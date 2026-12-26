@@ -139,9 +139,12 @@ impl Art {
     }
     pub fn enqueue_jpeg(&mut self, id: TrackId, bytes: Vec<u8>) {
         // Remote-requested ids are already marked pending by the request
-        // path; pending must not block the reply. Only a completed cache
-        // entry suppresses re-enqueue.
-        if !self.cache.contains(&id) && self.tx.try_send(Job::Jpeg(id, bytes)).is_ok() {
+        // path; pending must not block the reply. A completed entry is
+        // replaced rather than suppressing the update: the follower
+        // re-checks art on every connect, and that fresh result (present
+        // or absent) must win over whatever was cached before.
+        self.cache.pop(&id);
+        if self.tx.try_send(Job::Jpeg(id, bytes)).is_ok() {
             self.pending.insert(id);
         }
     }

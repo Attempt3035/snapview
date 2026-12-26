@@ -1064,6 +1064,88 @@ mod extra_loopback_tests {
         ctx.send(ClientCmd::Shutdown).ok();
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn eager_cover_recheck_purges_stale_cache_on_every_connect() {
+        let (server_store, client_store, server_tx, server_rx, addr, code) =
+            start_server("cover-recheck");
+        let (lib, id) = sample_library();
+        // The sample track's file does not exist, so every re-check reports
+        // absent. Seed a stale cached cover: each connect must purge it.
+        let client_id = client_store.ensure_client_id();
+        server_store
+            .save_cover(&client_id, id, b"stale jpeg")
+            .unwrap();
+
+        let (ctx, crx) = spawn_client(client_store.clone(), None);
+        let wait_absent = |rx: &std::sync::mpsc::Receiver<ServerEvent>| {
+            while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+                if matches!(
+                    ev,
+                    ServerEvent::CoverReceived {
+                        track_id,
+                        bytes: None
+                    } if track_id == id
+                ) {
+                    return;
+                }
+            }
+            panic!("expected an eager absent cover report");
+        };
+
+        ctx.send(ClientCmd::Connect {
+            addr: addr.clone(),
+            method: AuthMethod::Code(code),
+            payload: Some(ClientPayload {
+                library: lib.clone(),
+                folder_label: Some("music".into()),
+                has_folder: true,
+            }),
+            state: follower_state(),
+        })
+        .unwrap();
+        wait_connected(&crx);
+        wait_absent(&server_rx);
+        assert_eq!(
+            server_store.load_cover(&client_id, id),
+            None,
+            "first connect must purge the stale cached cover"
+        );
+        let token = client_store
+            .load_paired_remotes()
+            .into_values()
+            .next()
+            .expect("pairing saved")
+            .token;
+
+        // A stale cover reappears (e.g. from an older session); a reconnect
+        // with the saved token re-checks art again and purges it again.
+        ctx.send(ClientCmd::Disconnect).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        server_store
+            .save_cover(&client_id, id, b"stale again")
+            .unwrap();
+        ctx.send(ClientCmd::Connect {
+            addr: addr.clone(),
+            method: AuthMethod::Token(token),
+            payload: Some(ClientPayload {
+                library: lib,
+                folder_label: Some("music".into()),
+                has_folder: true,
+            }),
+            state: follower_state(),
+        })
+        .unwrap();
+        wait_connected(&crx);
+        wait_absent(&server_rx);
+        assert_eq!(
+            server_store.load_cover(&client_id, id),
+            None,
+            "reconnect must re-check art and purge the stale cover again"
+        );
+        ctx.send(ClientCmd::Shutdown).ok();
+        server_tx.send(ServerCmd::Stop).ok();
+    }
 }
 
 #[cfg(test)]

@@ -236,9 +236,31 @@ fn encode_cover(path: &Path) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Push every cover in the library to the remote right away (backpressured
-/// by the bounded writer queue), instead of waiting for tracks to scroll
-/// into view. Cancelled when the generation counter moves on.
+fn cover_sync_frame(track_id: TrackId, path: &Path) -> OutFrame {
+    match encode_cover(path) {
+        Some(bytes) if !bytes.is_empty() && bytes.len() <= MAX_COVER => OutFrame::Cover {
+            header: CoverHeader {
+                track_id,
+                present: true,
+            },
+            bytes,
+        },
+        _ => OutFrame::Cover {
+            header: CoverHeader {
+                track_id,
+                present: false,
+            },
+            bytes: Vec::new(),
+        },
+    }
+}
+
+/// Re-check every cover in the library on each connection and push the
+/// current result to the remote right away (backpressured by the bounded
+/// writer queue), instead of waiting for tracks to scroll into view.
+/// Tracks whose art no longer decodes are reported absent explicitly so
+/// the remote can purge any stale cached cover. Cancelled when the
+/// generation counter moves on.
 fn spawn_cover_sync(
     writer: mpsc::SyncSender<OutFrame>,
     cover_map: Arc<HashMap<TrackId, PathBuf>>,
@@ -253,17 +275,7 @@ fn spawn_cover_sync(
             if gen_counter.load(Ordering::SeqCst) != generation {
                 return;
             }
-            let Some(bytes) = encode_cover(path) else {
-                continue;
-            };
-            let sent = writer.send(OutFrame::Cover {
-                header: CoverHeader {
-                    track_id: *id,
-                    present: true,
-                },
-                bytes,
-            });
-            if sent.is_err() {
+            if writer.send(cover_sync_frame(*id, path)).is_err() {
                 return;
             }
         }

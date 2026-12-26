@@ -994,7 +994,7 @@ fn handle_connection(
                             );
                             continue;
                         }
-                        if header.present && bytes.len() <= MAX_COVER {
+                        if header.present && !bytes.is_empty() && bytes.len() <= MAX_COVER {
                             let _ = store.save_cover(&client_id, header.track_id, &bytes);
                             emit(
                                 &ev,
@@ -1005,6 +1005,10 @@ fn handle_connection(
                                 },
                             );
                         } else {
+                            // The follower re-checks art on every connect; an
+                            // absent/invalid result is authoritative for this
+                            // track, so purge any stale cached cover.
+                            let _ = store.delete_cover(&client_id, header.track_id);
                             emit(
                                 &ev,
                                 &ctx,

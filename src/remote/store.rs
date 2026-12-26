@@ -256,6 +256,16 @@ impl Store {
         let path = self.cover_path(client_id, track_id)?;
         fs::read(path).ok()
     }
+    pub fn delete_cover(&self, client_id: &str, track_id: TrackId) -> Result<(), String> {
+        let path = self
+            .cover_path(client_id, track_id)
+            .ok_or("invalid client id")?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
     pub fn delete_client_cache(&self, client_id: &str) -> Result<(), String> {
         let dir = self
             .client_cache_dir(client_id)
@@ -348,6 +358,11 @@ mod extra_tests {
         let track = TrackId::from_path(Path::new("/music/a.flac"));
         store.save_cover(&client_id, track, b"jpegdata").unwrap();
         assert_eq!(store.load_cover(&client_id, track).unwrap(), b"jpegdata");
+        store.delete_cover(&client_id, track).unwrap();
+        assert_eq!(store.load_cover(&client_id, track), None);
+        // Deleting an already-absent cover is fine; invalid ids are not.
+        store.delete_cover(&client_id, track).unwrap();
+        assert!(store.delete_cover("../escape", track).is_err());
         // Invalid ids are rejected for state/covers too.
         assert!(
             store
