@@ -7,6 +7,7 @@ pub enum Tab {
     Library,
     Appearance,
     Compatibility,
+    Serato,
     About,
 }
 #[derive(Default)]
@@ -37,6 +38,7 @@ impl App {
                 (Tab::Library, "Library"),
                 (Tab::Appearance, "Appearance"),
                 (Tab::Compatibility, "Compatibility"),
+                (Tab::Serato, "Serato"),
                 (Tab::About, "About"),
             ] {
                 ui.selectable_value(tab, id, title);
@@ -172,6 +174,45 @@ impl App {
                     self.cfg.folder.is_some() && self.weight_error.is_none(),
                     |ui| self.genre_settings(ui, height - 54.),
                 );
+            }
+            Tab::Serato => {
+                ui.strong("Serato DJ Pro");
+                if ui
+                    .checkbox(&mut self.cfg.serato, "Send new track selections to Serato")
+                    .changed()
+                {
+                    self.serato.clear();
+                    self.save_config();
+                }
+                ui.label("Select a track, then switch to Serato’s All library within two minutes. Snapview searches once and leaves the search in place. Loading stays manual.");
+                ui.label("Keep the library visible and close dialogs before switching. Always check the highlighted file before pressing Load.");
+                ui.separator();
+                ui.label("On macOS 27.3 or later, allow Snapview Serato Bridge to access only Serato DJ Pro under Privacy & Security → System & App Protection Override → Choose Apps.");
+                ui.add_enabled_ui(self.cfg.serato, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Request access").clicked() {
+                            self.serato.request(None, &ctx);
+                        }
+                        if ui
+                            .add_enabled(self.selected.is_some(), Button::new("Resend selection"))
+                            .clicked()
+                            && let Some(i) = self.selected
+                        {
+                            self.serato.request(
+                                Some(self.lib.tracks[self.graph.track_index(i)].path.clone()),
+                                &ctx,
+                            );
+                        }
+                        if ui.button("Cancel queue").clicked() {
+                            self.serato.clear();
+                        }
+                    });
+                    match &self.serato.status {
+                        Some(Err(msg)) => ui.colored_label(WARNING, msg),
+                        Some(Ok(msg)) => ui.colored_label(ACCENT, *msg),
+                        None => ui.colored_label(MUTED, "Waiting for a selection"),
+                    };
+                });
             }
             Tab::About => {
                 ui.heading(concat!("snapview  ", env!("CARGO_PKG_VERSION")));

@@ -4,6 +4,7 @@ mod config;
 mod graph;
 mod library;
 mod music;
+mod serato;
 mod settings;
 
 use config::Config;
@@ -60,6 +61,7 @@ struct App {
     settings: Option<settings::Tab>,
     genres: settings::Table,
     search: Search,
+    serato: serato::Integration,
     error: Option<String>,
     weight_error: Option<String>,
     save_at: Option<Instant>,
@@ -122,6 +124,7 @@ impl App {
             settings: None,
             genres: Default::default(),
             search: Default::default(),
+            serato: Default::default(),
             weight_error: None,
             save_at: None,
         };
@@ -177,6 +180,7 @@ impl App {
         self.weights = weights.unwrap_or_default();
         self.genres = Default::default();
         self.search = Default::default();
+        self.serato.clear();
         self.lib = Library::default();
         self.graph = Default::default();
         self.selected = None;
@@ -312,6 +316,29 @@ impl App {
                         {
                             self.search.open = true;
                             self.settings = None;
+                        }
+                        if self.cfg.serato && ui.available_width() > 80. {
+                            let (text, color) = match &self.serato.status {
+                                None => ("Serato", MUTED),
+                                Some(Ok(s)) => (*s, ACCENT),
+                                Some(Err(_)) => ("Check Serato", WARNING),
+                            };
+                            let response = ui.add(
+                                Label::new(RichText::new(text).color(color))
+                                    .truncate()
+                                    .sense(Sense::click()),
+                            );
+                            if response.clicked() {
+                                self.settings = Some(settings::Tab::Serato);
+                                self.search.open = false;
+                            }
+                            response.on_hover_text(
+                                self.serato
+                                    .status
+                                    .as_ref()
+                                    .and_then(|s| s.as_ref().err())
+                                    .map_or("Serato settings", String::as_str),
+                            );
                         }
                     });
                 });
@@ -497,10 +524,13 @@ impl App {
 }
 impl eframe::App for App {
     fn on_exit(&mut self) {
+        self.serato.clear();
         self.flush();
     }
     fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
+        let previous = self.selected;
+        self.serato.refresh();
         if let Some(rx) = &self.scan {
             match rx.try_recv() {
                 Ok(lib) => {
@@ -575,6 +605,15 @@ impl eframe::App for App {
         }
         if self.settings.is_some() {
             self.show_settings(ctx);
+        }
+        // Hand off only on a new selection. Activation and Escape leave the
+        // queue intact; it expires on its own or is replaced by the next pick.
+        if self.cfg.serato
+            && self.selected.is_some_and(|i| Some(i) != previous)
+            && let Some(i) = self.selected
+        {
+            let path = self.lib.tracks[self.graph.track_index(i)].path.clone();
+            self.serato.request(Some(path), ctx);
         }
     }
 }

@@ -38,6 +38,20 @@ Artwork and labels scale down with distance. Hover for full details when a row h
 
 Settings → Compatibility adjusts the overall influence and individual genre weights. A zero weight ignores that label. If either track lacks weighted genres, similarity defaults to neutral. Genre settings are saved on change in `.snapview.toml` at the selected folder root. Global preferences are in `~/Library/Application Support/snapview/settings.toml`. Music files and Serato sidecars are never written.
 
+## Serato DJ Pro
+
+Selections can be handed off to Serato instead of loading decks manually. Enable it under **Settings → Serato** (on by default). Select a track in snapview, then switch to Serato within two minutes. snapview searches the All library for that exact filename and confirms the row; the search stays in place so your controller's Load button works normally. Nothing is ever loaded or played automatically.
+
+The handoff waits until Serato is frontmost, so browsing in snapview is uninterrupted. The header indicator shows the queue state and any problems. Failures are conservative: duplicate or missing files, ambiguous results and lost focus all stop with a warning instead of guessing.
+
+Requirements:
+
+- Serato DJ Pro with your music in its library (files must be imported and not missing).
+- macOS 27.3 or later: allow **Snapview Serato Bridge** to access only **Serato DJ Pro** under Privacy & Security → System & App Protection Override → Choose Apps. Use Settings → Serato → Request access.
+- Xcode command line tools to build the bundled bridge helper.
+
+Serato's catalog is opened read-only to resolve and verify file paths. Serato's own files are never written.
+
 ## Checks
 
 ```sh

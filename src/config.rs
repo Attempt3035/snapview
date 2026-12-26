@@ -30,6 +30,7 @@ pub struct Config {
     pub notation: Notation,
     pub fold: bool,
     pub separate_steps: u8,
+    pub serato: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -40,6 +41,7 @@ impl Default for Config {
             notation: Notation::Camelot,
             fold: false,
             separate_steps: 3,
+            serato: true,
         }
     }
 }
@@ -89,6 +91,7 @@ mod tests {
     fn step_preference() {
         let mut cfg: Config = toml::from_str("fold = true").unwrap();
         assert!(cfg.fold);
+        assert!(cfg.serato);
         assert_eq!(cfg.separate_steps, 3);
         cfg.separate_steps = 1;
         assert_eq!(

@@ -16,6 +16,10 @@ walkdir = "3.1.1"
 serde = {version="1.0.230", features=["derive"]}
 toml = "1.2.3"
 lru = "0.19.2"
+rusqlite = "0.44.0"
+tempfile = "3.27.0"
+objc2-app-kit = {version="0.3.2",default-features=false,features=["std","NSRunningApplication","NSWorkspace","libc"]}
+objc2 = "0.6.5"
 
 [profile.dev.package."*"]
 opt-level = 1

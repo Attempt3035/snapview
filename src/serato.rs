@@ -1,0 +1,306 @@
+//! One-shot handoff to Serato's All search. No commands to load or play.
+use eframe::egui::Context;
+use objc2_app_kit::NSWorkspace;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::mpsc::{self, Receiver, Sender},
+    time::{Duration, Instant},
+};
+
+const BRIDGE: &str = env!("SERATO_BRIDGE");
+const SERATO: &str = "com.serato.seratodj";
+type Outcome = Result<&'static str, String>;
+
+#[derive(Default)]
+pub struct Integration {
+    cancel: Option<Sender<()>>,
+    updates: Option<Receiver<Outcome>>,
+    pub status: Option<Outcome>,
+}
+
+impl Integration {
+    pub fn clear(&mut self) {
+        // Disconnecting the sender also wakes a worker waiting for app focus.
+        *self = Self::default();
+    }
+
+    pub fn request(&mut self, path: Option<PathBuf>, ctx: &Context) {
+        self.clear();
+        self.status = Some(Ok("Checking…"));
+        let (tx, rx) = mpsc::channel();
+        let (cancel, stop) = mpsc::channel();
+        self.cancel = Some(cancel);
+        self.updates = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let update = |state| {
+                let _ = tx.send(state);
+                ctx.request_repaint();
+            };
+            let result = if let Some(path) = path {
+                select(&path, &stop, |msg| update(Ok(msg)))
+            } else {
+                bridge(&["authorize"]).map(|_| "Authorized")
+            };
+            update(result);
+        });
+    }
+
+    pub fn refresh(&mut self) {
+        if let Some(rx) = &self.updates {
+            for state in rx.try_iter() {
+                self.status = Some(state);
+            }
+        }
+    }
+}
+
+fn bridge(args: &[&str]) -> Result<String, String> {
+    let out = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let result = Command::new("/usr/bin/open")
+        .args(["-g", "-n", "-W", "--stdout"])
+        .arg(out.path())
+        .arg(BRIDGE)
+        .arg("--args")
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let report = std::fs::read_to_string(out.path()).map_err(|e| e.to_string())?;
+    let msg = report.trim();
+    if let Some(pid) = msg.strip_prefix("ok ") {
+        return Ok(pid.to_owned());
+    }
+    if msg.is_empty() {
+        return Err(format!(
+            "Could not run Serato Bridge: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    Err(msg.to_owned())
+}
+
+fn frontmost(pid: &str) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .is_some_and(|app| {
+                app.processIdentifier().to_string() == pid
+                    && app
+                        .bundleIdentifier()
+                        .is_some_and(|id| id.to_string() == SERATO)
+            })
+    })
+}
+
+fn wait(stop: &Receiver<()>, ms: u64) -> Result<(), String> {
+    match stop.recv_timeout(Duration::from_millis(ms)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+        _ => Err("Selection canceled".into()),
+    }
+}
+
+fn catalog() -> Result<Connection, String> {
+    let path = directories::BaseDirs::new()
+        .ok_or("Home directory unavailable")?
+        .home_dir()
+        .join("Library/Application Support/Serato/Library/master.sqlite");
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("Cannot open Serato catalog read-only: {e}"))?;
+    db.busy_timeout(Duration::from_millis(120))
+        .map_err(|e| e.to_string())?;
+    Ok(db)
+}
+
+// Resolve the local file before sending keys. Fail closed on duplicate,
+// missing or unsupported paths instead of approximating by artist/title.
+fn lookup(db: &Connection, path: &Path) -> Result<(i64, String), String> {
+    let portable = path
+        .strip_prefix("/")
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or("Invalid music path")?;
+    let mut stmt = db
+        .prepare("SELECT id,file_name FROM asset WHERE portable_id=?1 AND is_missing=0 LIMIT 2")
+        .map_err(|e| e.to_string())?;
+    let matches = stmt
+        .query_map([portable], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|e| e.to_string())?;
+    match matches.as_slice() {
+        [(id, name)] if Some(name.as_str()) == path.file_name().and_then(|s| s.to_str()) => {
+            Ok((*id, name.clone()))
+        }
+        [] => Err("File not found in the Serato library".into()),
+        _ => Err("Serato path is ambiguous or mismatched".into()),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Match {
+    Pending,
+    Ambiguous,
+    Wrong,
+    Unique,
+    Selected,
+}
+
+fn check(db: &Connection, id: i64, query: &str) -> rusqlite::Result<Match> {
+    // A short read transaction keeps the filter, result rows and selection
+    // consistent even while Serato updates its WAL.
+    let tx = db.unchecked_transaction()?;
+    let context=tx.query_row(
+        "SELECT id,source_table FROM assetlist_context WHERE is_active=1 AND source_type=4 AND filter_raw_text=?1",
+        [query], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
+    let Some((list, table)) = context else {
+        return Ok(Match::Pending);
+    };
+    if !table
+        .strip_prefix("anonymous_table_")
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut rows = tx.prepare(&format!(
+        "SELECT asset_id FROM {table} WHERE is_visible=1 LIMIT 2"
+    ))?;
+    let visible = rows
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    match visible.as_slice() {
+        [] => Ok(Match::Pending),
+        [found] if *found != id => Ok(Match::Wrong),
+        [_] => {
+            let selected = tx.query_row(
+                "SELECT count(*)=1 AND min(asset_id)=?2 FROM selection_asset WHERE assetlist_id=?1",
+                (list, id),
+                |r| r.get::<_, bool>(0),
+            )?;
+            Ok(if selected {
+                Match::Selected
+            } else {
+                Match::Unique
+            })
+        }
+        _ => Ok(Match::Ambiguous),
+    }
+}
+
+fn select(path: &Path, stop: &Receiver<()>, progress: impl Fn(&'static str)) -> Outcome {
+    let pid = bridge(&["check"])?;
+    let (id, query) = lookup(&catalog()?, path)?;
+    progress("Queued · switch to Serato");
+    let start = Instant::now();
+    while !frontmost(&pid) {
+        wait(stop, 65)?;
+        if start.elapsed() > Duration::from_secs(120) {
+            return Err("Queue expired — select again".into());
+        }
+    }
+    progress("Searching…");
+    // Allow the fullscreen Space switch to finish. Never redirect keys to
+    // the foreground application if Serato loses focus.
+    wait(stop, 180)?;
+    if !frontmost(&pid) {
+        return Err("Serato lost focus".into());
+    }
+    if bridge(&["search", &query])? != pid {
+        return Err("Serato restarted".into());
+    }
+    let db = catalog()?;
+    let mut confirmed = false;
+    let mut state = Match::Pending;
+    for _ in 0..32 {
+        wait(stop, 45)?;
+        if !frontmost(&pid) {
+            return Err("Serato lost focus".into());
+        }
+        state = check(&db, id, &query).map_err(|e| format!("Cannot verify Serato search: {e}"))?;
+        if confirmed && state == Match::Selected {
+            return Ok("Verified in Serato");
+        }
+        if !confirmed && matches!(state, Match::Unique | Match::Selected) {
+            bridge(&["confirm", &pid])?;
+            confirmed = true;
+        }
+    }
+    Err(match state {
+        Match::Ambiguous => "Multiple results — select manually in Serato",
+        Match::Wrong => "Wrong result — check Serato before loading",
+        _ => "Selection unverified — check Serato before loading",
+    }
+    .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn catalog() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE asset(id INTEGER PRIMARY KEY, portable_id TEXT, file_name TEXT, is_missing INTEGER);
+             CREATE TABLE assetlist_context(id INTEGER PRIMARY KEY, source_type INTEGER, source_table TEXT, filter_raw_text TEXT, is_active INTEGER);
+             CREATE TABLE selection_asset(assetlist_id INTEGER, asset_id INTEGER);
+             CREATE TABLE anonymous_table_9(asset_id INTEGER PRIMARY KEY, is_visible INTEGER);",
+        ).unwrap();
+        db
+    }
+    #[test]
+    fn resolves_paths_strictly() {
+        let db = catalog();
+        db.execute(
+            "INSERT INTO asset VALUES(5,'Users/x/Music/A.flac','A.flac',0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            lookup(&db, Path::new("/Users/x/Music/A.flac")).unwrap().0,
+            5
+        );
+        assert_eq!(
+            lookup(&db, Path::new("/Users/x/Music/B.flac")).unwrap_err(),
+            "File not found in the Serato library"
+        );
+        db.execute(
+            "INSERT INTO asset VALUES(6,'Users/x/Music/A.flac','A.flac',0)",
+            [],
+        )
+        .unwrap();
+        assert!(lookup(&db, Path::new("/Users/x/Music/A.flac")).is_err());
+    }
+    #[test]
+    fn verifies_search_results() {
+        let db = catalog();
+        db.execute(
+            "INSERT INTO asset VALUES(5,'Users/x/Music/A.flac','A.flac',0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(check(&db, 5, "A.flac").unwrap(), Match::Pending);
+        db.execute(
+            "INSERT INTO assetlist_context VALUES(1,4,'anonymous_table_9','A.flac',1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(check(&db, 5, "other").unwrap(), Match::Pending);
+        db.execute("INSERT INTO anonymous_table_9 VALUES(5,1)", [])
+            .unwrap();
+        assert_eq!(check(&db, 5, "A.flac").unwrap(), Match::Unique);
+        db.execute("INSERT INTO selection_asset VALUES(1,5)", [])
+            .unwrap();
+        assert_eq!(check(&db, 5, "A.flac").unwrap(), Match::Selected);
+        db.execute("INSERT INTO anonymous_table_9 VALUES(7,1)", [])
+            .unwrap();
+        assert_eq!(check(&db, 5, "A.flac").unwrap(), Match::Ambiguous);
+        db.execute("DELETE FROM anonymous_table_9", []).unwrap();
+        db.execute("INSERT INTO anonymous_table_9 VALUES(8,1)", [])
+            .unwrap();
+        assert_eq!(check(&db, 5, "A.flac").unwrap(), Match::Wrong);
+        db.execute("UPDATE assetlist_context SET source_table='main'", [])
+            .unwrap();
+        assert!(check(&db, 5, "A.flac").is_err());
+    }
+}
