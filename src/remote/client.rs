@@ -7,8 +7,8 @@ use eframe::egui::Context;
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -225,6 +225,49 @@ impl Drop for CoverGuard {
 /// Run snapshot building + the auth handshake on a separate thread so the
 /// client worker stays responsive: Disconnect/Shutdown can cancel an
 /// in-flight attempt by invalidating its generation.
+fn encode_cover(path: &Path) -> Option<Vec<u8>> {
+    let rgba = crate::library::cover(path)?;
+    let img = image::RgbaImage::from_raw(256, 256, rgba)?;
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut out), 80);
+    encoder.encode_image(&img).ok()?;
+    Some(out)
+}
+
+/// Push every cover in the library to the remote right away (backpressured
+/// by the bounded writer queue), instead of waiting for tracks to scroll
+/// into view. Cancelled when the generation counter moves on.
+fn spawn_cover_sync(
+    writer: mpsc::SyncSender<OutFrame>,
+    cover_map: Arc<HashMap<TrackId, PathBuf>>,
+    gen_counter: Arc<AtomicU64>,
+    generation: u64,
+) {
+    gen_counter.store(generation, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let mut tracks: Vec<(&TrackId, &PathBuf)> = cover_map.iter().collect();
+        tracks.sort_by_key(|(id, _)| id.to_hex());
+        for (id, path) in tracks {
+            if gen_counter.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let Some(bytes) = encode_cover(path) else {
+                continue;
+            };
+            let sent = writer.send(OutFrame::Cover {
+                header: CoverHeader {
+                    track_id: *id,
+                    present: true,
+                },
+                bytes,
+            });
+            if sent.is_err() {
+                return;
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_attempt(
     store: Store,
@@ -286,6 +329,7 @@ pub fn spawn_client(
         let mut backoff = Duration::from_secs(1);
         let mut explicit = false;
         let mut in_flight_gen: Option<u64> = None;
+        let cover_gen = Arc::new(AtomicU64::new(0));
         let cover_inflight = Arc::new(AtomicUsize::new(0));
 
         // Closure-like attempt as a block via macro-free helper fn below is
@@ -310,6 +354,30 @@ pub fn spawn_client(
                         if conn_gen == generation && writer.is_some() {
                             if let Some(s) = &mut stored {
                                 s.state.selected = sel;
+                            }
+                            // Drive Serato from this worker thread right
+                            // away: snapview may be unfocused/occluded (Serato
+                            // stays frontmost), so waiting for the next UI
+                            // frame would stall the handoff.
+                            if let Some(id) = sel
+                                && crate::serato::SUPPORTED
+                                && let Some(path) = stored
+                                    .as_ref()
+                                    .and_then(|st| st.cover_map.get(&id).cloned())
+                            {
+                                let ev2 = ev_tx.clone();
+                                let ctx2 = ctx.clone();
+                                crate::serato::handoff_background(path, move |res| {
+                                    if let Err(e) = res {
+                                        emit(
+                                            &ev2,
+                                            &ctx2,
+                                            ClientEvent::Notice(format!(
+                                                "Serato handoff failed: {e}"
+                                            )),
+                                        );
+                                    }
+                                });
                             }
                             emit(&ev_tx, &ctx, ClientEvent::RemoteSelection(sel));
                         }
@@ -341,18 +409,7 @@ pub fn spawn_client(
                             let counter = cover_inflight.clone();
                             std::thread::spawn(move || {
                                 let _guard = CoverGuard(counter);
-                                let bytes = map.get(&track_id).and_then(|p| {
-                                    let rgba = crate::library::cover(p)?;
-                                    let img = image::RgbaImage::from_raw(256, 256, rgba)?;
-                                    let mut out = Vec::new();
-                                    let mut encoder =
-                                        image::codecs::jpeg::JpegEncoder::new_with_quality(
-                                            Cursor::new(&mut out),
-                                            80,
-                                        );
-                                    encoder.encode_image(&img).ok()?;
-                                    Some(out)
-                                });
+                                let bytes = map.get(&track_id).and_then(|p| encode_cover(p));
                                 let header = CoverHeader {
                                     track_id,
                                     present: bytes.is_some(),
@@ -369,6 +426,7 @@ pub fn spawn_client(
                             continue;
                         }
                         writer = None;
+                        cover_gen.fetch_add(1, Ordering::SeqCst);
                         let kicked = matches!(
                             reason.as_deref(),
                             Some("kicked") | Some("stopped") | Some("replaced")
@@ -432,6 +490,14 @@ pub fn spawn_client(
                                 st.snapshot = done.snapshot;
                             }
                             send_initial(st, writer.as_ref().unwrap());
+                            if st.state.view.prefs.art {
+                                spawn_cover_sync(
+                                    writer.as_ref().unwrap().clone(),
+                                    st.cover_map.clone(),
+                                    cover_gen.clone(),
+                                    generation,
+                                );
+                            }
                         }
                         emit(
                             &ev_tx,
@@ -594,6 +660,7 @@ pub fn spawn_client(
                 }
                 ClientCmd::Disconnect => {
                     explicit = true;
+                    cover_gen.fetch_add(1, Ordering::SeqCst);
                     if let Some(w) = writer.take() {
                         let _ = w.send(OutFrame::Control(Message::Goodbye {
                             reason: "client disconnected".into(),

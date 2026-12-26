@@ -106,6 +106,7 @@ struct App {
     last_remote_view: Option<ViewState>,
     remote_folder_label: Option<String>,
     suppress_next_handoff: bool,
+    suppress_handoff_id: Option<TrackId>,
 }
 impl App {
     fn new(cc: &eframe::CreationContext, root: Option<PathBuf>) -> Self {
@@ -174,6 +175,7 @@ impl App {
             last_remote_view: None,
             remote_folder_label: None,
             suppress_next_handoff: false,
+            suppress_handoff_id: None,
         };
         if let Some(folder) = root.or_else(|| app.cfg.folder.clone()) {
             app.open(folder, ctx);
@@ -510,6 +512,9 @@ impl App {
                     self.remote.notice = Some("Client has no library loaded".into());
                 }
                 RemoteEvent::RemoteSelection(sel) => {
+                    // The client worker already queued the Serato handoff
+                    // for this selection; suppress the App-side duplicate.
+                    self.suppress_handoff_id = sel;
                     match sel {
                         None => self.selected = None,
                         Some(id) => {
@@ -1004,6 +1009,11 @@ impl eframe::App for App {
         let ctx = &root.ctx().clone();
         let previous = self.selected;
         self.poll_remote();
+        if self.remote.is_following() || self.remote.is_connecting() {
+            // Keep the frame loop ticking while following so state syncs
+            // promptly even when this window is unfocused/occluded.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.serato.refresh();
         let (latest_changed, played_changed) = self.watcher.refresh();
         if self.remote.is_serving() {
@@ -1138,9 +1148,18 @@ impl eframe::App for App {
         }
         // Hand off only on a new selection. Activation and Escape leave the
         // queue intact; it expires on its own or is replaced by the next pick.
+        let selected_id = self
+            .selected
+            .and_then(|i| self.lib.tracks.get(i))
+            .map(|t| t.id);
+        let remote_suppressed = selected_id.is_some() && self.suppress_handoff_id == selected_id;
+        if remote_suppressed {
+            self.suppress_handoff_id = None;
+        }
         if self.suppress_next_handoff {
             self.suppress_next_handoff = false;
-        } else if serato::SUPPORTED
+        } else if !remote_suppressed
+            && serato::SUPPORTED
             && !self.remote.is_serving()
             && self.cfg.serato
             && self.selected.is_some_and(|i| Some(i) != previous)

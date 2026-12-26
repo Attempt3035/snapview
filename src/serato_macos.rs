@@ -58,6 +58,19 @@ impl Integration {
     }
 }
 
+/// Run a selection handoff on a background thread without any egui
+/// involvement, so it works while snapview itself is not focused (e.g. a
+/// remote-driven selection arriving while Serato stays frontmost). The
+/// outcome is reported through `done`.
+pub fn handoff_background(path: PathBuf, done: impl FnOnce(Outcome) + Send + 'static) {
+    std::thread::spawn(move || {
+        let (cancel, stop) = mpsc::channel::<()>();
+        let result = select(&path, &stop, |_| {});
+        drop(cancel);
+        done(result);
+    });
+}
+
 fn bridge(args: &[&str]) -> Result<String, String> {
     let out = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let result = Command::new("/usr/bin/open")

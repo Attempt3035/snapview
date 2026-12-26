@@ -11,7 +11,7 @@ use std::path::PathBuf;
 pub const SUPPORTED: bool = cfg!(target_os = "macos");
 
 #[cfg(target_os = "macos")]
-pub use crate::serato_macos::{Integration, Watcher};
+pub use crate::serato_macos::{Integration, Watcher, handoff_background};
 
 #[cfg(not(target_os = "macos"))]
 mod stub {
@@ -33,6 +33,13 @@ mod stub {
         pub fn refresh(&mut self) {}
     }
 
+    pub fn handoff_background(
+        _path: PathBuf,
+        done: impl FnOnce(Result<&'static str, String>) + Send + 'static,
+    ) {
+        done(Err("Serato integration is available on macOS only".into()));
+    }
+
     pub struct Watcher {
         pub latest: Option<(PathBuf, i64)>,
         pub played: HashSet<PathBuf>,
@@ -51,4 +58,4 @@ mod stub {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub use stub::{Integration, Watcher};
+pub use stub::{Integration, Watcher, handoff_background};
