@@ -1,11 +1,14 @@
 use crate::music::{self, Genres, Key};
+use crate::remote::protocol::TrackId;
 use lofty::{config::ParseOptions, prelude::*, probe::Probe};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
 
+#[derive(Clone)]
 pub struct Track {
+    pub id: TrackId,
     pub path: PathBuf,
     pub title: String,
     pub artist: String,
@@ -13,11 +16,34 @@ pub struct Track {
     pub key: Key,
     pub genres: Genres,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Library {
     pub tracks: Vec<Track>,
     pub excluded: Vec<(PathBuf, String)>,
     pub counts: BTreeMap<String, usize>,
+    /// Display label supplied by a remote client snapshot; local libraries
+    /// use `Config::folder` instead.
+    pub folder_label: Option<String>,
+    index: HashMap<TrackId, usize>,
+}
+impl Library {
+    pub fn rebuild_index(&mut self) {
+        self.index = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+    }
+    pub fn index_of(&self, id: TrackId) -> Option<usize> {
+        self.index
+            .get(&id)
+            .copied()
+            .or_else(|| self.tracks.iter().position(|t| t.id == id))
+    }
+    pub fn id_of_path(&self, path: &Path) -> Option<TrackId> {
+        self.tracks.iter().find(|t| t.path == path).map(|t| t.id)
+    }
 }
 fn mp4_tempo(path: &Path) -> Option<String> {
     use lofty::mp4::{AtomData, AtomIdent, Mp4File};
@@ -139,6 +165,7 @@ fn make(
         return Err(issues.join(", "));
     };
     Ok(Track {
+        id: TrackId::from_path(path),
         path: path.into(),
         title: title.unwrap_or_else(|| {
             path.file_stem()
@@ -190,6 +217,7 @@ pub fn scan(root: &Path) -> Library {
             Err(reason) => lib.excluded.push((p.into(), reason)),
         }
     }
+    lib.rebuild_index();
     lib
 }
 pub fn cover(path: &Path) -> Option<Vec<u8>> {

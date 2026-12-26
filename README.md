@@ -1,6 +1,6 @@
 # snapview
 
-A native macOS track browser for DJs. It reads existing tags, with no audio analysis, playback or deck integration.
+A native track browser for DJs that runs on macOS and Linux. It reads existing tags, with no audio analysis, playback or deck integration. On macOS it can also hand selections off to Serato DJ Pro (see below); that integration is macOS-only.
 
 ## Run
 
@@ -21,9 +21,9 @@ Omit the folder to reopen the last library or choose a new one. The scan include
 | Select | Click a track or choose a search result |
 | Activate | Automatic — load the track onto a deck in Serato |
 | Recenter | Space |
-| Search | ⌘F, then arrows and Return |
-| Rescan | ⌘R |
-| Settings | ⌘, |
+| Search | ⌘F (Ctrl+F on Linux), then arrows and Return |
+| Rescan | ⌘R (Ctrl+R on Linux) |
+| Settings | ⌘, (Ctrl+, on Linux) |
 | Dismiss or deselect | Esc |
 
 Each column represents a rounded BPM. Gaps show the count of skipped tempos. The blue pulse marks the active track; white marks a selection. Hover for the key, original BPM and genres. Activation follows the latest deck load in Serato; there is no manual activate control. Tracks played in the current Serato session show monochrome artwork with italic labels, and **Settings → Appearance → Hide played tracks** removes them from view entirely (the loaded track always stays visible). Plays are sourced live from Serato's session history, so mid-session launches already reflect everything played tonight.
@@ -36,7 +36,7 @@ Artwork and labels scale down with distance. Hover for full details when a row h
 
 ## Preferences
 
-Settings → Compatibility adjusts the overall influence and individual genre weights. A zero weight ignores that label. If either track lacks weighted genres, similarity defaults to neutral. Genre settings are saved on change in `.snapview.toml` at the selected folder root. Global preferences are in `~/Library/Application Support/snapview/settings.toml`. Music files and Serato sidecars are never written.
+Settings → Compatibility adjusts the overall influence and individual genre weights. A zero weight ignores that label. If either track lacks weighted genres, similarity defaults to neutral. Genre settings are saved on change in `.snapview.toml` at the selected folder root. Global preferences are in snapview's config directory (`~/Library/Application Support/snapview/settings.toml` on macOS, `~/.config/snapview/settings.toml` on Linux). Music files and Serato sidecars are never written.
 
 ## Serato DJ Pro
 
@@ -52,6 +52,28 @@ Requirements:
 
 Serato's catalog is opened read-only to resolve and verify file paths, follow deck loads and read the current session's played tracks. Serato's own files are never written.
 
+## Remote mode (LAN)
+
+Two snapview instances can be linked over your local network, so the selection screen can live on a different machine from Serato. For example, run the remote on a Linux laptop and the follower on the macOS machine running Serato:
+
+- **Remote** — Settings → Remote → **Use as remote**. Shows an 8-digit pairing code. It needs no music files and no Serato; it displays the connected client's library (sent as compressed track metadata only — no audio) and caches it, so it still shows the last library when the client is offline.
+- **Follower** — Settings → Remote → **Connect to remote**. Scans the LAN for remotes (or connect manually by `IP:port`), then pair with the code shown on the remote. After that it reconnects automatically with a saved token — no code needed again.
+
+The remote owns the selection and the view settings (key notation, track size, artwork, genre weights); changes are mirrored on the follower and persisted there. The follower owns the library and Serato: new deck loads and played tracks flow back to the remote, and selecting a track on the remote queues the usual verified Serato handoff on the follower (manual loading, as before). Camera/scroll position stays local to each machine. Album artwork is fetched lazily as small thumbnails and cached on the remote.
+
+Only one client can be attached to a remote at a time; extra clients stay paired and cached but are told the remote is in use. Several clients can pair over time — the remote's **Paired clients** list shows each one's status, and **Forget** removes its pairing and cached library.
+
+Notes:
+
+- Discovery uses UDP port 47821; the remote also listens on an ephemeral TCP port advertised over discovery. Allow these through your firewall, and make sure both machines are on the same network (or use the manual `IP:port` field when broadcast discovery is blocked).
+- Traffic is **plaintext** on the LAN, protected only by the pairing code/token. Pair only on networks you trust. No audio files or absolute file paths are transferred — metadata, thumbnails and display labels only.
+- Caches live in snapview's data directory (`remote/clients/<id>/…` on the remote, `client/…` for saved pairings on the follower). Token files are written owner-only.
+- On Linux there is no Serato tab: a Linux instance is best used as the remote. A Linux follower works too, minus Serato handoff/watcher features.
+
+## Building on Linux
+
+Use the same commands as above. You need a Rust toolchain (via mise or rustup) plus the usual GUI libraries for X11/Wayland and Vulkan/GL (e.g. `libx11-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libvulkan-dev` on Debian/Ubuntu). Serato support is compiled only on macOS, so no Xcode tooling is required on Linux.
+
 ## Checks
 
 ```sh
@@ -59,3 +81,5 @@ mise exec -- cargo fmt --check
 mise exec -- cargo test
 mise exec -- cargo clippy --all-targets -- -D warnings
 ```
+
+On macOS you can also cross-check the Linux build with `mise exec -- cargo check --target aarch64-unknown-linux-gnu` (add the target with `rustup target add aarch64-unknown-linux-gnu`).

@@ -1,3 +1,4 @@
+use crate::remote::protocol::TrackId;
 use eframe::{
     egui::*,
     wgpu::{self, util::DeviceExt},
@@ -9,13 +10,17 @@ use std::{
     sync::{Arc, Mutex, mpsc},
 };
 
-type ResultImage = (PathBuf, Option<Vec<u8>>);
+type ResultImage = (TrackId, Option<Vec<u8>>);
+enum Job {
+    File(TrackId, PathBuf),
+    Jpeg(TrackId, Vec<u8>),
+}
 pub struct Art {
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
-    cache: lru::LruCache<PathBuf, Option<wgpu::BindGroup>>,
-    pending: HashSet<PathBuf>,
-    tx: mpsc::SyncSender<PathBuf>,
+    cache: lru::LruCache<TrackId, Option<wgpu::BindGroup>>,
+    pending: HashSet<TrackId>,
+    tx: mpsc::SyncSender<Job>,
     rx: mpsc::Receiver<ResultImage>,
 }
 struct Batch {
@@ -37,6 +42,14 @@ impl CallbackTrait for Batch {
             pass.draw(0..4, i as u32..i as u32 + 1);
         }
     }
+}
+fn decode_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    image::load_from_memory(bytes)
+        .ok()?
+        .resize_to_fill(256, 256, image::imageops::FilterType::Triangle)
+        .into_rgba8()
+        .into_raw()
+        .into()
 }
 impl Art {
     pub fn new(state: &RenderState, ctx: &Context) -> Self {
@@ -82,7 +95,7 @@ impl Art {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let (tx, jobs) = mpsc::sync_channel::<PathBuf>(12);
+        let (tx, jobs) = mpsc::sync_channel::<Job>(64);
         let jobs = Arc::new(Mutex::new(jobs));
         let (results, rx) = mpsc::channel();
         for _ in 0..2 {
@@ -91,11 +104,14 @@ impl Art {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 loop {
-                    let Ok(path) = jobs.lock().unwrap().recv() else {
+                    let Ok(job) = jobs.lock().unwrap().recv() else {
                         break;
                     };
-                    let pixels = crate::library::cover(&path);
-                    if results.send((path, pixels)).is_err() {
+                    let (id, pixels) = match job {
+                        Job::File(id, path) => (id, crate::library::cover(&path)),
+                        Job::Jpeg(id, bytes) => (id, decode_jpeg(&bytes)),
+                    };
+                    if results.send((id, pixels)).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -109,6 +125,24 @@ impl Art {
             pending: Default::default(),
             tx,
             rx,
+        }
+    }
+    pub fn clear(&mut self) {
+        self.cache.clear();
+        self.pending.clear();
+    }
+    pub fn knows(&self, id: TrackId) -> bool {
+        self.cache.contains(&id) || self.pending.contains(&id)
+    }
+    pub fn mark_pending(&mut self, id: TrackId) {
+        self.pending.insert(id);
+    }
+    pub fn enqueue_jpeg(&mut self, id: TrackId, bytes: Vec<u8>) {
+        // Remote-requested ids are already marked pending by the request
+        // path; pending must not block the reply. Only a completed cache
+        // entry suppresses re-enqueue.
+        if !self.cache.contains(&id) && self.tx.try_send(Job::Jpeg(id, bytes)).is_ok() {
+            self.pending.insert(id);
         }
     }
     fn upload(&self, state: &RenderState, rgba: &[u8]) -> wgpu::BindGroup {
@@ -153,21 +187,21 @@ impl Art {
         state: &RenderState,
         painter: &Painter,
         rect: Rect,
-        mut covers: Vec<(&PathBuf, Pos2, f32, f32, f32)>,
+        mut covers: Vec<(TrackId, Option<PathBuf>, Pos2, f32, f32, f32)>,
     ) {
-        while let Ok((path, data)) = self.rx.try_recv() {
-            self.pending.remove(&path);
+        while let Ok((id, data)) = self.rx.try_recv() {
+            self.pending.remove(&id);
             let bind = data.map(|pixels| self.upload(state, &pixels));
-            self.cache.put(path, bind);
+            self.cache.put(id, bind);
         }
         covers.sort_by(|a, b| {
-            a.1.distance_sq(rect.center())
-                .total_cmp(&b.1.distance_sq(rect.center()))
+            a.2.distance_sq(rect.center())
+                .total_cmp(&b.2.distance_sq(rect.center()))
         });
         let mut bindings = Vec::new();
         let mut bytes = Vec::new();
-        for (path, p, radius, sat, opacity) in covers {
-            if let Some(entry) = self.cache.get(path) {
+        for (id, path, p, radius, sat, opacity) in covers {
+            if let Some(entry) = self.cache.get(&id) {
                 if let Some(b) = entry {
                     let xy = (p - rect.center()) * 2. / rect.size();
                     let r = Vec2::splat(radius) * 2. / rect.size();
@@ -176,8 +210,11 @@ impl Art {
                     }
                     bindings.push(b.clone());
                 }
-            } else if !self.pending.contains(path) && self.tx.try_send(path.clone()).is_ok() {
-                self.pending.insert(path.clone());
+            } else if !self.pending.contains(&id)
+                && let Some(path) = path
+                && self.tx.try_send(Job::File(id, path)).is_ok()
+            {
+                self.pending.insert(id);
             }
         }
         if bindings.is_empty() {

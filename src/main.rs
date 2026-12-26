@@ -4,13 +4,18 @@ mod config;
 mod graph;
 mod library;
 mod music;
+mod remote;
 mod serato;
+#[cfg(target_os = "macos")]
+mod serato_macos;
 mod settings;
 
 use config::Config;
 use eframe::egui::*;
 use library::Library;
 use music::Weights;
+use remote::protocol::{TrackId, ViewPrefs, ViewState};
+use remote::{RemoteController, RemoteEvent};
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -24,6 +29,31 @@ const ACCENT: Color32 = Color32::from_rgb(80, 168, 255);
 const MUTED: Color32 = Color32::from_rgb(168, 178, 192);
 const TEXT: Color32 = Color32::from_rgb(243, 246, 250);
 const WARNING: Color32 = Color32::from_rgb(255, 191, 88);
+
+fn mod_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    }
+}
+fn code_display(code: &str) -> String {
+    if code.len() == 8 {
+        format!("{} {}", &code[..4], &code[4..])
+    } else {
+        code.to_owned()
+    }
+}
+struct SavedLocal {
+    lib: Library,
+    weights: Weights,
+    prefs: ViewPrefs,
+    active: usize,
+    selected: Option<usize>,
+    played: HashSet<TrackId>,
+    serato: bool,
+    weight_error: Option<String>,
+}
 
 fn main() -> eframe::Result {
     let root = std::env::args_os().nth(1).map(PathBuf::from);
@@ -57,7 +87,7 @@ struct App {
     /// Active and selected are stable track indices, not node indices,
     /// because hiding played tracks renumbers the graph's nodes.
     active: usize,
-    played: HashSet<PathBuf>,
+    played: HashSet<TrackId>,
     selected: Option<usize>,
     dirty: bool,
     settings: Option<settings::Tab>,
@@ -69,6 +99,13 @@ struct App {
     weight_error: Option<String>,
     save_at: Option<Instant>,
     global_ok: bool,
+    remote: RemoteController,
+    saved_local: Option<SavedLocal>,
+    pending_ids: Option<(Option<TrackId>, Option<TrackId>, HashSet<TrackId>)>,
+    cover_asked: HashSet<TrackId>,
+    last_remote_view: Option<ViewState>,
+    remote_folder_label: Option<String>,
+    suppress_next_handoff: bool,
 }
 impl App {
     fn new(cc: &eframe::CreationContext, root: Option<PathBuf>) -> Self {
@@ -130,6 +167,13 @@ impl App {
             watcher: serato::Watcher::spawn(ctx),
             weight_error: None,
             save_at: None,
+            remote: RemoteController::new(),
+            saved_local: None,
+            pending_ids: None,
+            cover_asked: Default::default(),
+            last_remote_view: None,
+            remote_folder_label: None,
+            suppress_next_handoff: false,
         };
         if let Some(folder) = root.or_else(|| app.cfg.folder.clone()) {
             app.open(folder, ctx);
@@ -137,7 +181,7 @@ impl App {
         app
     }
     fn save_config(&mut self) {
-        if !self.global_ok {
+        if !self.global_ok || self.remote.is_serving() {
             return;
         }
         let path = config::global();
@@ -149,6 +193,12 @@ impl App {
         }
     }
     fn flush(&mut self) {
+        if self.remote.is_serving() {
+            if self.save_at.take().is_some() {
+                self.persist_serving();
+            }
+            return;
+        }
         if self.save_at.take().is_some()
             && let Some(root) = &self.cfg.folder
             && let Err(e) = config::save(&root.join(".snapview.toml"), &self.weights)
@@ -156,12 +206,354 @@ impl App {
             self.error = Some(e);
         }
     }
+    fn selection_editable(&self) -> bool {
+        self.remote.is_local() || self.remote.serving_online()
+    }
+    fn view_editable(&self) -> bool {
+        self.remote.is_local() || self.remote.serving_online()
+    }
+    fn current_ids(&self) -> (Option<TrackId>, Option<TrackId>, HashSet<TrackId>) {
+        let sel = self
+            .selected
+            .and_then(|i| self.lib.tracks.get(i))
+            .map(|t| t.id);
+        let act = self.lib.tracks.get(self.active).map(|t| t.id);
+        (sel, act, self.played.clone())
+    }
+    fn apply_ids(
+        &mut self,
+        selected: Option<TrackId>,
+        active: Option<TrackId>,
+        played: HashSet<TrackId>,
+    ) {
+        if !self.lib.tracks.is_empty() {
+            self.selected = selected.and_then(|id| self.lib.index_of(id));
+            if let Some(a) = active.and_then(|id| self.lib.index_of(id)) {
+                self.active = a;
+            } else if self.active >= self.lib.tracks.len() {
+                self.active = 0;
+            }
+        } else {
+            self.selected = None;
+            self.active = 0;
+        }
+        self.played = played
+            .into_iter()
+            .filter(|id| self.lib.index_of(*id).is_some())
+            .collect();
+    }
+    fn consume_pending_if_known(&mut self) {
+        let Some((sel, act, played)) = self.pending_ids.clone() else {
+            return;
+        };
+        if self.lib.tracks.is_empty() {
+            return;
+        }
+        let known = sel.is_none_or(|id| self.lib.index_of(id).is_some())
+            && act.is_none_or(|id| self.lib.index_of(id).is_some())
+            && played.iter().all(|id| self.lib.index_of(*id).is_some());
+        if known {
+            self.pending_ids = None;
+            self.apply_ids(sel, act, played);
+        }
+        // Otherwise keep pending for the incoming fresh snapshot; the
+        // LibraryReady handler consumes it unconditionally (filtering).
+    }
+    fn apply_view_session(&mut self, view: &ViewState) {
+        let old_size = self.cfg.size;
+        view.prefs.apply_to(&mut self.cfg);
+        self.weights = view.weights.clone();
+        if old_size != self.cfg.size {
+            self.graph.height = 0.;
+        }
+        self.dirty = true;
+        self.last_remote_view = Some(view.clone());
+    }
+    fn after_selection_changed(&mut self) {
+        if self.remote.serving_online() {
+            let (sel, active, played) = self.current_ids();
+            self.remote.send_selection(sel);
+            self.remote.persist_serving(remote::server::SessionPersist {
+                view: ViewState::from_app(&self.cfg, &self.weights),
+                selected: sel,
+                active,
+                played: played.into_iter().collect(),
+            });
+        }
+    }
+    fn sync_serving_view(&mut self) {
+        if !self.remote.is_serving() {
+            return;
+        }
+        let view = ViewState::from_app(&self.cfg, &self.weights);
+        if self.last_remote_view.as_ref() != Some(&view) {
+            self.last_remote_view = Some(view.clone());
+            self.remote.send_view(view);
+            self.persist_serving();
+        }
+    }
+    fn persist_serving(&mut self) {
+        if !self.remote.is_serving() {
+            return;
+        }
+        let (sel, active, played) = self.current_ids();
+        self.remote.persist_serving(remote::server::SessionPersist {
+            view: ViewState::from_app(&self.cfg, &self.weights),
+            selected: sel,
+            active,
+            played: played.into_iter().collect(),
+        });
+    }
+    fn request_remote_cover(&mut self, id: TrackId) {
+        if self.art.knows(id) || self.cover_asked.contains(&id) {
+            return;
+        }
+        self.cover_asked.insert(id);
+        if let Some(cid) = self.remote.active_client_id()
+            && let Some(bytes) = self.remote.store.load_cover(&cid, id)
+        {
+            self.art.enqueue_jpeg(id, bytes);
+            return;
+        }
+        self.art.mark_pending(id);
+        if self.remote.serving_online() {
+            self.remote.request_cover(id);
+        }
+    }
+    fn follower_state(&self) -> remote::client::FollowerState {
+        let (sel, active, played) = self.current_ids();
+        remote::client::FollowerState {
+            view: ViewState::from_app(&self.cfg, &self.weights),
+            selected: sel,
+            active,
+            played: played.into_iter().collect(),
+        }
+    }
+    fn push_follower_state(&mut self) {
+        if self.remote.is_following() || self.remote.is_connecting() {
+            let state = self.follower_state();
+            self.remote.sync_follower(state);
+        }
+    }
+    fn start_serving(&mut self, ctx: &Context) {
+        if !self.remote.is_local() || self.scan.is_some() {
+            if self.scan.is_some() {
+                self.error = Some("Wait for the library scan to finish first".into());
+            }
+            return;
+        }
+        self.flush();
+        self.saved_local = Some(SavedLocal {
+            lib: std::mem::take(&mut self.lib),
+            weights: std::mem::take(&mut self.weights),
+            prefs: ViewPrefs::from_config(&self.cfg),
+            active: self.active,
+            selected: self.selected.take(),
+            played: std::mem::take(&mut self.played),
+            serato: self.cfg.serato,
+            weight_error: self.weight_error.take(),
+        });
+        self.serato.clear();
+        self.search = Default::default();
+        self.art.clear();
+        self.cover_asked.clear();
+        self.pending_ids = None;
+        self.remote_folder_label = None;
+        self.last_remote_view = None;
+        self.genres = Default::default();
+        self.active = 0;
+        self.dirty = true;
+        self.remote.start_serving(ctx);
+    }
+    fn stop_serving(&mut self) {
+        self.persist_serving();
+        self.remote.stop_serving();
+        self.art.clear();
+        self.cover_asked.clear();
+        self.pending_ids = None;
+        self.remote_folder_label = None;
+        self.last_remote_view = None;
+        self.search = Default::default();
+        if let Some(saved) = self.saved_local.take() {
+            self.lib = saved.lib;
+            self.weights = saved.weights;
+            saved.prefs.apply_to(&mut self.cfg);
+            self.active = if self.lib.tracks.is_empty() {
+                0
+            } else {
+                saved.active.min(self.lib.tracks.len() - 1)
+            };
+            self.selected = saved.selected.filter(|i| *i < self.lib.tracks.len());
+            self.played = saved.played;
+            self.cfg.serato = saved.serato;
+            self.weight_error = saved.weight_error;
+            // Re-derive played/active from the live watcher, which kept
+            // polling (read-only) while serving.
+            let watched: HashSet<TrackId> = self
+                .watcher
+                .played
+                .iter()
+                .filter_map(|path| self.lib.id_of_path(path))
+                .collect();
+            if !watched.is_empty() || !self.watcher.played.is_empty() {
+                self.played = watched;
+            }
+            if let Some((path, _)) = &self.watcher.latest
+                && let Some(i) = self.lib.tracks.iter().position(|t| &t.path == path)
+            {
+                self.active = i;
+            }
+        }
+        self.suppress_next_handoff = true;
+        self.dirty = true;
+        self.genres = Default::default();
+    }
+    fn connect_to_remote(
+        &mut self,
+        ctx: &Context,
+        addr: String,
+        method: remote::protocol::AuthMethod,
+    ) {
+        if self.scan.is_some() {
+            self.remote.connect_error = Some("Wait for the library scan to finish first".into());
+            return;
+        }
+        let payload = self
+            .cfg
+            .folder
+            .as_ref()
+            .map(|folder| remote::client::ClientPayload {
+                library: self.lib.clone(),
+                folder_label: folder.file_name().map(|n| n.to_string_lossy().into_owned()),
+                has_folder: true,
+            });
+        let state = self.follower_state();
+        self.remote.connect(ctx, addr, method, payload, state);
+    }
+    fn disconnect_following(&mut self) {
+        self.remote.disconnect();
+    }
+    fn poll_remote(&mut self) {
+        let events = self.remote.poll();
+        for ev in events {
+            match ev {
+                RemoteEvent::Attached => {
+                    self.art.clear();
+                    self.cover_asked.clear();
+                    self.pending_ids = None;
+                }
+                RemoteEvent::Detached => {
+                    self.pending_ids = None;
+                }
+                RemoteEvent::CachedState { state } => {
+                    if let Some(state) = state {
+                        if let Some(view) = state.view {
+                            self.apply_view_session(&view);
+                        }
+                        let played: HashSet<TrackId> = state.played.into_iter().collect();
+                        self.pending_ids = Some((state.selected, state.active, played));
+                        self.consume_pending_if_known();
+                    }
+                }
+                RemoteEvent::ClientStateAdopted {
+                    view,
+                    selected,
+                    active,
+                    played,
+                } => {
+                    self.apply_view_session(&view);
+                    let played: HashSet<TrackId> = played.into_iter().collect();
+                    self.pending_ids = Some((selected, active, played));
+                    self.consume_pending_if_known();
+                }
+                RemoteEvent::LibraryReady { library } => {
+                    let (sel, act, played) = if let Some(p) = self.pending_ids.take() {
+                        p
+                    } else {
+                        self.current_ids()
+                    };
+                    self.remote_folder_label = library.folder_label.clone();
+                    self.lib = library;
+                    self.art.clear();
+                    self.cover_asked.clear();
+                    self.genres = Default::default();
+                    self.dirty = true;
+                    self.apply_ids(sel, act, played);
+                }
+                RemoteEvent::SeratoState { active, played } => {
+                    if active.is_some_and(|id| self.lib.index_of(id).is_none()) {
+                        // Unknown in the current (possibly stale) library:
+                        // park it for the incoming snapshot.
+                        let (sel, _, _) = self.current_ids();
+                        self.pending_ids = Some((sel, active, played.into_iter().collect()));
+                        continue;
+                    }
+                    let new_active = active.and_then(|id| self.lib.index_of(id));
+                    let changed = new_active.is_some_and(|i| i != self.active);
+                    if changed {
+                        self.activate(new_active.unwrap());
+                        self.remote.send_selection(None);
+                    }
+                    self.played = played
+                        .into_iter()
+                        .filter(|id| self.lib.index_of(*id).is_some())
+                        .collect();
+                    if self.cfg.hide_played {
+                        self.dirty = true;
+                    }
+                }
+                RemoteEvent::CoverReceived { track_id, bytes } => match bytes {
+                    Some(b) => self.art.enqueue_jpeg(track_id, b),
+                    None => self.art.enqueue_jpeg(track_id, Vec::new()),
+                },
+                RemoteEvent::NoLibrary => {
+                    self.remote.notice = Some("Client has no library loaded".into());
+                }
+                RemoteEvent::RemoteSelection(sel) => {
+                    match sel {
+                        None => self.selected = None,
+                        Some(id) => {
+                            if let Some(i) = self.lib.index_of(id) {
+                                self.selected = Some(i);
+                            }
+                            // Unknown in current library: ignore (a fresh
+                            // snapshot/reconnect will reconcile).
+                        }
+                    }
+                }
+                RemoteEvent::RemoteView(view) => {
+                    if view.validate().is_ok() {
+                        self.apply_view_session(&view);
+                        self.save_config();
+                        self.save_at = Some(Instant::now() + Duration::from_millis(400));
+                    }
+                }
+                RemoteEvent::Connected => {
+                    self.serato.clear();
+                    self.search.open = false;
+                }
+                RemoteEvent::WentLocal => {
+                    self.flush();
+                }
+                RemoteEvent::Notice
+                | RemoteEvent::ServerStarted
+                | RemoteEvent::AuthFailed
+                | RemoteEvent::Reconnecting => {}
+            }
+        }
+    }
     fn pick(&mut self, ctx: &Context) {
+        if !self.remote.is_local() {
+            return;
+        }
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
             self.open(path, ctx);
         }
     }
     fn open(&mut self, root: PathBuf, ctx: &Context) {
+        if !self.remote.is_local() {
+            return;
+        }
         if !root.is_dir() {
             self.error = Some(format!("Folder unavailable: {}", root.display()));
             return;
@@ -205,12 +597,14 @@ impl App {
             self.search.open = false;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R))
+            && self.remote.is_local()
             && self.scan.is_none()
             && let Some(root) = self.cfg.folder.clone()
         {
             self.open(root, ctx);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F))
+            && self.selection_editable()
             && !self.lib.tracks.is_empty()
         {
             self.search.open = true;
@@ -221,8 +615,9 @@ impl App {
                 self.search.open = false
             } else if self.settings.is_some() {
                 self.settings = None
-            } else {
-                self.selected = None
+            } else if self.selection_editable() {
+                self.selected = None;
+                self.after_selection_changed();
             }
         }
         if self.settings.is_some() || self.search.open || self.graph.nodes.is_empty() {
@@ -257,7 +652,21 @@ impl App {
                     ui.add_space(10.);
                     ui.separator();
                     ui.add_space(6.);
-                    if let Some(root) = &self.cfg.folder {
+                    if self.remote.is_serving() {
+                        let label = self
+                            .remote_folder_label
+                            .clone()
+                            .unwrap_or_else(|| "Remote library".into());
+                        ui.add_sized(
+                            [115., 24.],
+                            Label::new(RichText::new(label).strong()).truncate(),
+                        );
+                        if self.scan.is_some() {
+                            ui.spinner();
+                        } else {
+                            ui.colored_label(MUTED, format!("{} tracks", self.lib.tracks.len()));
+                        }
+                    } else if let Some(root) = &self.cfg.folder {
                         ui.add_sized(
                             [115., 24.],
                             Label::new(
@@ -293,17 +702,71 @@ impl App {
                             self.settings = Some(settings::Tab::Library);
                             self.search.open = false;
                         }
-                        if ui.checkbox(&mut self.cfg.art, "Artwork").changed() {
-                            self.save_config();
+                        // Remote-mode indicator (click opens the Remote tab).
+                        let indicator: Option<(String, Color32)> = if self.remote.is_serving() {
+                            let s = self.remote.serving.as_ref().unwrap();
+                            if s.connected {
+                                Some((format!("Remote · {} connected", s.active_name), ACCENT))
+                            } else if !self.lib.tracks.is_empty() {
+                                Some(("Remote · offline cache".into(), MUTED))
+                            } else {
+                                Some(("Remote · waiting".into(), WARNING))
+                            }
+                        } else if self.remote.is_following() {
+                            let f = self.remote.following.as_ref().unwrap();
+                            match f.status {
+                                remote::FollowStatus::Connected => {
+                                    Some((format!("Following {}", f.remote_name), ACCENT))
+                                }
+                                remote::FollowStatus::Reconnecting => {
+                                    Some((format!("Reconnecting to {}…", f.remote_name), WARNING))
+                                }
+                                remote::FollowStatus::Connecting => {
+                                    Some((format!("Connecting to {}…", f.remote_name), MUTED))
+                                }
+                            }
+                        } else if self.remote.is_connecting() {
+                            Some(("Connecting…".into(), MUTED))
+                        } else {
+                            None
+                        };
+                        if let Some((text, color)) = indicator {
+                            let resp = ui.add(
+                                Label::new(RichText::new(text).color(color).strong())
+                                    .truncate()
+                                    .sense(Sense::click()),
+                            );
+                            if resp.clicked() {
+                                self.settings = Some(settings::Tab::Remote);
+                                self.search.open = false;
+                            }
+                            resp.on_hover_text("Remote settings");
                         }
                         if ui
-                            .add_enabled(!self.lib.tracks.is_empty(), Button::new("Search    ⌘F"))
+                            .add_enabled_ui(self.view_editable(), |ui| {
+                                ui.checkbox(&mut self.cfg.art, "Artwork")
+                            })
+                            .response
+                            .changed()
+                        {
+                            self.save_config();
+                            if self.remote.is_serving() {
+                                self.persist_serving();
+                                self.remote
+                                    .send_view(ViewState::from_app(&self.cfg, &self.weights));
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                self.selection_editable() && !self.lib.tracks.is_empty(),
+                                Button::new(format!("Search    {}F", mod_key())),
+                            )
                             .clicked()
                         {
                             self.search.open = true;
                             self.settings = None;
                         }
-                        if self.cfg.serato && ui.available_width() > 80. {
+                        if serato::SUPPORTED && self.cfg.serato && ui.available_width() > 80. {
                             let (text, color) = match &self.serato.status {
                                 None => ("Serato", MUTED),
                                 Some(Ok(s)) => (*s, ACCENT),
@@ -407,7 +870,7 @@ impl App {
                                 let title = RichText::new(format!("{}  —  {}", t.title, t.artist))
                                     .size(16.);
                                 ui.add(
-                                    Label::new(if self.played.contains(&t.path) {
+                                    Label::new(if self.played.contains(&t.id) {
                                         title.italics().color(Color32::LIGHT_GRAY)
                                     } else {
                                         title
@@ -430,6 +893,7 @@ impl App {
     fn show_search(&mut self, ctx: &Context) {
         let s = &mut self.search;
         let mut open = true;
+        let mut jump_out: Option<usize> = None;
         Window::new("Search tracks")
             .anchor(Align2::CENTER_TOP, [0., 80.])
             .resizable(false)
@@ -458,7 +922,7 @@ impl App {
                             // jumped to either.
                             && !(self.cfg.hide_played
                                 && *i != self.active
-                                && self.played.contains(&t.path))
+                                && self.played.contains(&t.id))
                     })
                     .collect();
                 if matches.is_empty() {
@@ -489,7 +953,7 @@ impl App {
                         t.artist
                     );
                     let label = RichText::new(label);
-                    let label = if self.played.contains(&t.path) {
+                    let label = if self.played.contains(&t.id) {
                         label.italics().color(Color32::LIGHT_GRAY)
                     } else {
                         label
@@ -511,43 +975,70 @@ impl App {
                         matches.len()
                     ),
                 );
-                if let Some(i) = jump {
-                    self.selected = Some(i);
-                    if let Some(node) = self.graph.node_for_track(i) {
-                        self.graph.focus = self.graph.nodes[node].target.x;
-                    }
-                    s.open = false;
-                    ctx.request_repaint();
-                }
+                jump_out = jump;
             });
         s.open &= open;
+        if let Some(i) = jump_out {
+            self.selected = Some(i);
+            self.after_selection_changed();
+            if let Some(node) = self.graph.node_for_track(i) {
+                self.graph.focus = self.graph.nodes[node].target.x;
+            }
+            self.search.open = false;
+            ctx.request_repaint();
+        }
     }
 }
 impl eframe::App for App {
     fn on_exit(&mut self) {
         self.serato.clear();
-        self.flush();
+        if self.remote.is_serving() {
+            self.persist_serving();
+            self.remote.stop_serving();
+        } else {
+            self.remote.shutdown_client();
+            self.flush();
+        }
     }
     fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         let previous = self.selected;
+        self.poll_remote();
         self.serato.refresh();
         let (latest_changed, played_changed) = self.watcher.refresh();
-        if played_changed {
-            self.played = self.watcher.played.clone();
-            if self.cfg.hide_played {
-                self.dirty = true;
+        if self.remote.is_serving() {
+            // Remote never uses its local Serato watcher for effective state.
+            self.serato.clear();
+        } else {
+            let mut follower_changed = false;
+            if played_changed {
+                self.played = self
+                    .watcher
+                    .played
+                    .iter()
+                    .filter_map(|p| self.lib.id_of_path(p))
+                    .collect();
+                if self.cfg.hide_played {
+                    self.dirty = true;
+                }
+                follower_changed = true;
+            }
+            // Follow the most recent deck load. Tracks outside the chosen
+            // folder are ignored quietly.
+            if latest_changed
+                && let Some((path, _)) = self.watcher.latest.clone()
+                && let Some(track) = self.lib.tracks.iter().position(|t| t.path == path)
+            {
+                self.activate(track);
+                follower_changed = true;
+            }
+            if follower_changed {
+                self.push_follower_state();
             }
         }
-        // Follow the most recent deck load. Tracks outside the chosen folder
-        // are ignored quietly.
-        if latest_changed
-            && let Some((path, _)) = self.watcher.latest.clone()
-            && let Some(track) = self.lib.tracks.iter().position(|t| t.path == path)
+        if self.remote.is_local()
+            && let Some(rx) = &self.scan
         {
-            self.activate(track);
-        }
-        if let Some(rx) = &self.scan {
             match rx.try_recv() {
                 Ok(lib) => {
                     self.scan = None;
@@ -597,7 +1088,27 @@ impl eframe::App for App {
                 if self.lib.tracks.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.4);
-                        if self.scan.is_some() {
+                        if self.remote.is_serving() {
+                            let serving = self.remote.serving.clone().unwrap();
+                            if serving.connected {
+                                ui.heading("Client connected — waiting for its library…");
+                            } else {
+                                ui.heading("Waiting for a client to connect");
+                            }
+                            if !serving.code.is_empty() {
+                                ui.add_space(10.);
+                                ui.label(RichText::new(code_display(&serving.code)).size(34.).monospace().strong());
+                                ui.colored_label(MUTED, "Pairing code — enter it on the other machine");
+                            }
+                            ui.colored_label(
+                                MUTED,
+                                "On the machine with Serato and your music, open Settings → Remote → Connect to remote.",
+                            );
+                        } else if self.remote.is_following() || self.remote.is_connecting() {
+                            ui.spinner();
+                            ui.heading("Connected to remote");
+                            ui.colored_label(MUTED, "This machine has no library loaded.");
+                        } else if self.scan.is_some() {
                             ui.spinner();
                             ui.heading("Reading track metadata…");
                         } else {
@@ -616,6 +1127,9 @@ impl eframe::App for App {
                     self.canvas(ui, frame.wgpu_render_state().unwrap());
                 }
             });
+        if self.search.open && !self.selection_editable() {
+            self.search.open = false;
+        }
         if self.search.open {
             self.show_search(ctx);
         }
@@ -624,7 +1138,11 @@ impl eframe::App for App {
         }
         // Hand off only on a new selection. Activation and Escape leave the
         // queue intact; it expires on its own or is replaced by the next pick.
-        if self.cfg.serato
+        if self.suppress_next_handoff {
+            self.suppress_next_handoff = false;
+        } else if serato::SUPPORTED
+            && !self.remote.is_serving()
+            && self.cfg.serato
             && self.selected.is_some_and(|i| Some(i) != previous)
             && let Some(i) = self.selected
         {

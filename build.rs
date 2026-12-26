@@ -3,6 +3,11 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=macos/SeratoBridge.swift");
     println!("cargo:rerun-if-changed=macos/Info.plist");
+    // The Swift bridge (and codesigning) only exist on macOS. On other
+    // targets the app uses the Serato stub in src/serato.rs.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
     let bundle = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("Snapview Serato Bridge.app");
     let contents = bundle.join("Contents");
     fs::create_dir_all(contents.join("MacOS")).unwrap();

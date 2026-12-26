@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "clipboard"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "clipboard", "x11", "wayland", "system_fonts"] }
 egui-wgpu = "0.38.1"
 lofty = "0.26.0"
 id3 = "1.17.6"
@@ -14,12 +14,19 @@ rand = "0.10.5"
 directories = "6.0.0"
 walkdir = "3.1.1"
 serde = {version="1.0.230", features=["derive"]}
+serde_json = "1.0"
 toml = "1.2.3"
 lru = "0.19.2"
-rusqlite = "0.44.0"
-tempfile = "3.27.0"
+flate2 = "1.1"
+sha2 = "0.10"
+hostname = "0.4"
+if-addrs = "0.14"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = {version="0.3.2",default-features=false,features=["std","NSRunningApplication","NSWorkspace","libc"]}
 objc2 = "0.6.5"
+rusqlite = "0.44.0"
+tempfile = "3.27.0"
 
 [profile.dev.package."*"]
 opt-level = 1

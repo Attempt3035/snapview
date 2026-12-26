@@ -385,6 +385,7 @@ mod tests {
     use crate::config::Size;
     fn track(key: Key, bpm: f32) -> Track {
         Track {
+            id: crate::remote::protocol::TrackId::from_path(std::path::Path::new("track")),
             path: Default::default(),
             title: String::new(),
             artist: String::new(),

@@ -49,9 +49,8 @@ impl Default for Config {
 }
 pub fn global() -> PathBuf {
     directories::ProjectDirs::from("", "", "snapview")
-        .expect("macOS home directory")
-        .config_dir()
-        .join("settings.toml")
+        .map(|d| d.config_dir().join("settings.toml"))
+        .unwrap_or_else(|| std::env::temp_dir().join("snapview/settings.toml"))
 }
 pub fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
     match fs::read_to_string(path) {

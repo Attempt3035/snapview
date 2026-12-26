@@ -28,6 +28,7 @@ fn label(p: &Painter, at: Pos2, text: &str, size: f32, color: Color32, width: f3
 }
 impl App {
     pub fn canvas(&mut self, ui: &mut Ui, state: &RenderState) {
+        let editable = self.selection_editable();
         let rect = ui.max_rect();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let field = Rect::from_min_max(rect.min + vec2(48., 38.), rect.max);
@@ -43,7 +44,7 @@ impl App {
                     .tracks
                     .iter()
                     .enumerate()
-                    .filter(|(i, t)| *i != self.active && self.played.contains(&t.path))
+                    .filter(|(i, t)| *i != self.active && self.played.contains(&t.id))
                     .map(|(i, _)| i)
                     .collect()
             } else {
@@ -183,7 +184,7 @@ impl App {
             let mut p = p.clone();
             p.set_opacity(n.opacity);
             let t = &self.lib.tracks[n.track];
-            let played = self.played.contains(&t.path) && n.track != self.active;
+            let played = self.played.contains(&t.id) && n.track != self.active;
             let hover = n.opacity > 0.5
                 && response.hover_pos().is_some_and(|mouse| {
                     field.contains(mouse)
@@ -206,7 +207,12 @@ impl App {
             p.circle_filled(at, r, color);
             if self.cfg.art {
                 covers.push((
-                    &t.path,
+                    t.id,
+                    if t.path.as_os_str().is_empty() {
+                        None
+                    } else {
+                        Some(t.path.clone())
+                    },
                     at,
                     r - (r * 0.13).clamp(1.5, 3.),
                     if played {
@@ -280,12 +286,23 @@ impl App {
                 );
             }
         }
+        let mut cover_requests: Vec<crate::remote::protocol::TrackId> = Vec::new();
         if self.cfg.art {
+            cover_requests = covers
+                .iter()
+                .filter(|c| c.1.is_none())
+                .map(|c| c.0)
+                .collect();
             self.art.draw(state, &p, field, covers);
         }
-        // Selection only; activation follows deck loads in Serato.
-        if response.clicked() {
-            self.selected = hovered.map(|i| g.nodes[i].track);
+        // Selection only; activation follows deck loads in Serato. The
+        // remote is the selection authority while serving/following.
+        if response.clicked() && editable {
+            let new_selected = hovered.map(|i| g.nodes[i].track);
+            if new_selected != self.selected {
+                self.selected = new_selected;
+                self.after_selection_changed();
+            }
         }
         if let Some(i) = hovered {
             let n = &self.graph.nodes[i];
@@ -294,7 +311,7 @@ impl App {
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_ui_at_pointer(|ui| {
                     ui.set_max_width(400.);
-                    if self.played.contains(&t.path) {
+                    if self.played.contains(&t.id) {
                         ui.label(RichText::new(&t.title).italics().strong());
                         ui.label(RichText::new(&t.artist).italics());
                         ui.label("Played");
@@ -323,6 +340,11 @@ impl App {
                 });
         } else if response.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        if self.remote.is_serving() {
+            for id in cover_requests {
+                self.request_remote_cover(id);
+            }
         }
     }
 }

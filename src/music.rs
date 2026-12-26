@@ -105,7 +105,7 @@ pub fn genres(raw: &str) -> Genres {
         .collect()
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Weights {
     pub version: u32,
