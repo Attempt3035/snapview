@@ -133,9 +133,20 @@ impl App {
                 {
                     self.save_config();
                 }
+                if ui
+                    .checkbox(&mut self.cfg.hide_played, "Hide played tracks")
+                    .changed()
+                {
+                    self.dirty = true;
+                    self.save_config();
+                }
                 ui.colored_label(
                     MUTED,
                     "Track size adjusts the artwork, labels and spacing together.",
+                );
+                ui.colored_label(
+                    MUTED,
+                    "Played tracks are hidden instead of dimmed. The loaded track stays centred.",
                 );
             }
             Tab::Compatibility => {
@@ -162,10 +173,6 @@ impl App {
                     .on_hover_text("Keep every native tempo and add ÷2 and ×2 copies only where a native BPM column exists.")
                     .changed()
                 {
-                    if !self.cfg.fold {
-                        self.active=self.graph.track_index(self.active);
-                        self.selected=self.selected.map(|i|self.graph.track_index(i));
-                    }
                     self.dirty = true;
                     self.save_config();
                 }
@@ -185,6 +192,7 @@ impl App {
                     self.save_config();
                 }
                 ui.label("Select a track, then switch to Serato’s All library within two minutes. Snapview searches once and leaves the search in place. Loading stays manual.");
+                ui.label("Snapview follows the latest track loaded onto a deck and marks tracks played in the current Serato session, sourced read-only from its library.");
                 ui.label("Keep the library visible and close dialogs before switching. Always check the highlighted file before pressing Load.");
                 ui.separator();
                 ui.label("On macOS 27.3 or later, allow Snapview Serato Bridge to access only Serato DJ Pro under Privacy & Security → System & App Protection Override → Choose Apps.");
@@ -198,10 +206,8 @@ impl App {
                             .clicked()
                             && let Some(i) = self.selected
                         {
-                            self.serato.request(
-                                Some(self.lib.tracks[self.graph.track_index(i)].path.clone()),
-                                &ctx,
-                            );
+                            self.serato
+                                .request(Some(self.lib.tracks[i].path.clone()), &ctx);
                         }
                         if ui.button("Cancel queue").clicked() {
                             self.serato.clear();
@@ -216,7 +222,7 @@ impl App {
             }
             Tab::About => {
                 ui.heading(concat!("snapview  ", env!("CARGO_PKG_VERSION")));
-                ui.label("Select a track with a click. Double-click or press Enter to activate.");
+                ui.label("Click a track to select it. Loading it onto a Serato deck activates it.");
                 ui.label(
                     "Scroll or drag the background to navigate. Space recenters the active track.",
                 );

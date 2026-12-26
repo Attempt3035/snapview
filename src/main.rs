@@ -12,6 +12,7 @@ use eframe::egui::*;
 use library::Library;
 use music::Weights;
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
@@ -53,15 +54,17 @@ struct App {
     graph: graph::Graph,
     art: art::Art,
     scan: Option<mpsc::Receiver<Library>>,
+    /// Active and selected are stable track indices, not node indices,
+    /// because hiding played tracks renumbers the graph's nodes.
     active: usize,
-    played: std::collections::HashSet<PathBuf>,
+    played: HashSet<PathBuf>,
     selected: Option<usize>,
     dirty: bool,
-    restore: Option<PathBuf>,
     settings: Option<settings::Tab>,
     genres: settings::Table,
     search: Search,
     serato: serato::Integration,
+    watcher: serato::Watcher,
     error: Option<String>,
     weight_error: Option<String>,
     save_at: Option<Instant>,
@@ -108,7 +111,6 @@ impl App {
         ctx.set_global_style(style);
         let cfg = config::load::<Config>(&config::global());
         let mut app = Self {
-            restore: None,
             error: cfg.as_ref().err().cloned(),
             global_ok: cfg.is_ok(),
             cfg: cfg.unwrap_or_default(),
@@ -125,6 +127,7 @@ impl App {
             genres: Default::default(),
             search: Default::default(),
             serato: Default::default(),
+            watcher: serato::Watcher::spawn(ctx),
             weight_error: None,
             save_at: None,
         };
@@ -165,14 +168,6 @@ impl App {
         }
         self.flush();
         let root = root.canonicalize().unwrap_or(root);
-        self.restore = self
-            .lib
-            .tracks
-            .get(self.graph.track_index(self.active))
-            .map(|t| t.path.clone());
-        if self.cfg.folder.as_ref() != Some(&root) {
-            self.played.clear();
-        }
         self.cfg.folder = Some(root.clone());
         self.save_config();
         let weights = config::weights(&root);
@@ -193,14 +188,10 @@ impl App {
             ctx.request_repaint();
         });
     }
-    fn activate(&mut self, i: usize) {
-        let old = &self.lib.tracks[self.graph.track_index(self.active)].path;
-        let new = &self.lib.tracks[self.graph.track_index(i)].path;
-        if old != new {
-            self.played.insert(old.clone());
-            self.played.remove(new);
-        }
-        self.active = i;
+    /// Activation follows deck loads in Serato; played status comes from its
+    /// session history rather than snapview's own bookkeeping.
+    fn activate(&mut self, track: usize) {
+        self.active = track;
         self.selected = None;
         self.dirty = true;
     }
@@ -238,12 +229,7 @@ impl App {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::Space)) {
-            self.graph.focus = self.graph.nodes[self.active].target.x;
-        }
-        if ctx.input(|i| i.key_pressed(Key::Enter))
-            && let Some(idx) = self.selected
-        {
-            self.activate(idx);
+            self.graph.focus = self.graph.nodes[self.graph.active_node].target.x;
         }
     }
     fn header(&mut self, root: &mut Ui) {
@@ -361,9 +347,12 @@ impl App {
                     };
                     for (i, active) in [(Some(self.active), true), (self.selected, false)] {
                         let Some(i) = i else { continue };
-                        let t = &self.lib.tracks[self.graph.track_index(i)];
-                        let current = &self.lib.tracks[self.graph.track_index(self.active)];
-                        let node = self.graph.nodes.get(i);
+                        let t = &self.lib.tracks[i];
+                        let current = &self.lib.tracks[self.active];
+                        let node = self
+                            .graph
+                            .node_for_track(i)
+                            .and_then(|n| self.graph.nodes.get(n));
                         let factor = node.map_or(1., |n| n.factor);
                         let tempo = t.bpm * factor;
                         let badge = if factor == 1. {
@@ -378,9 +367,16 @@ impl App {
                         } else {
                             let delta = tempo
                                 - current.bpm
-                                    * self.graph.nodes.get(self.active).map_or(1., |n| n.factor);
+                                    * self
+                                        .graph
+                                        .nodes
+                                        .get(self.graph.active_node)
+                                        .map_or(1., |n| n.factor);
                             let genre = match node {
-                                Some(n) if !n.missing && !self.graph.nodes[self.active].missing => {
+                                Some(n)
+                                    if !n.missing
+                                        && !self.graph.nodes[self.graph.active_node].missing =>
+                                {
                                     format!("{:.0}% genre", n.sim * 100.)
                                 }
                                 _ => "Genre N/A".to_owned(),
@@ -423,7 +419,7 @@ impl App {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Recenter").on_hover_text("Space").clicked()
-                            && let Some(n) = self.graph.nodes.get(self.active)
+                            && let Some(n) = self.graph.nodes.get(self.graph.active_node)
                         {
                             self.graph.focus = n.target.x;
                         }
@@ -456,10 +452,13 @@ impl App {
                     .tracks
                     .iter()
                     .enumerate()
-                    .filter(|(_, t)| {
-                        format!("{} {}", t.title, t.artist)
-                            .to_lowercase()
-                            .contains(&query)
+                    .filter(|(i, t)| {
+                        format!("{} {}", t.title, t.artist).to_lowercase().contains(&query)
+                            // Hidden tracks are not in view, so they cannot be
+                            // jumped to either.
+                            && !(self.cfg.hide_played
+                                && *i != self.active
+                                && self.played.contains(&t.path))
                     })
                     .collect();
                 if matches.is_empty() {
@@ -514,7 +513,9 @@ impl App {
                 );
                 if let Some(i) = jump {
                     self.selected = Some(i);
-                    self.graph.focus = self.graph.nodes[i].target.x;
+                    if let Some(node) = self.graph.node_for_track(i) {
+                        self.graph.focus = self.graph.nodes[node].target.x;
+                    }
                     s.open = false;
                     ctx.request_repaint();
                 }
@@ -531,19 +532,34 @@ impl eframe::App for App {
         let ctx = &root.ctx().clone();
         let previous = self.selected;
         self.serato.refresh();
+        let (latest_changed, played_changed) = self.watcher.refresh();
+        if played_changed {
+            self.played = self.watcher.played.clone();
+            if self.cfg.hide_played {
+                self.dirty = true;
+            }
+        }
+        // Follow the most recent deck load. Tracks outside the chosen folder
+        // are ignored quietly.
+        if latest_changed
+            && let Some((path, _)) = self.watcher.latest.clone()
+            && let Some(track) = self.lib.tracks.iter().position(|t| t.path == path)
+        {
+            self.activate(track);
+        }
         if let Some(rx) = &self.scan {
             match rx.try_recv() {
                 Ok(lib) => {
                     self.scan = None;
+                    // Centre wherever Serato's latest deck load left things.
                     self.active = self
-                        .restore
-                        .take()
-                        .and_then(|path| lib.tracks.iter().position(|t| t.path == path))
+                        .watcher
+                        .latest
+                        .as_ref()
+                        .and_then(|(path, _)| lib.tracks.iter().position(|t| t.path == *path))
                         .unwrap_or_else(|| rand::random_range(0..lib.tracks.len().max(1)));
                     self.lib = lib;
-                    if let Some(track) = self.lib.tracks.get(self.active) {
-                        self.played.remove(&track.path);
-                    }
+                    self.dirty = true;
                     self.art = art::Art::new(frame.wgpu_render_state().unwrap(), ctx);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -612,7 +628,7 @@ impl eframe::App for App {
             && self.selected.is_some_and(|i| Some(i) != previous)
             && let Some(i) = self.selected
         {
-            let path = self.lib.tracks[self.graph.track_index(i)].path.clone();
+            let path = self.lib.tracks[i].path.clone();
             self.serato.request(Some(path), ctx);
         }
     }

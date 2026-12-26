@@ -36,9 +36,23 @@ impl App {
         let center = pos2(rect.center().x, field.center().y);
         let g = &mut self.graph;
         if self.dirty || g.height != height {
+            // Played tracks vanish entirely when configured, except the
+            // loaded track, which must stay visible to anchor the view.
+            let hidden: HashSet<usize> = if self.cfg.hide_played {
+                self.lib
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i != self.active && self.played.contains(&t.path))
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                Default::default()
+            };
             g.rebuild(
                 &self.lib.tracks,
                 self.active,
+                &hidden,
                 &self.cfg,
                 &self.weights,
                 height,
@@ -67,7 +81,7 @@ impl App {
         let origin = center - vec2(g.camera, 0.);
         let ruler = rect.top() + 20.;
         let line = Color32::from_rgb(42, 46, 53);
-        let active_node = &g.nodes[self.active];
+        let active_node = &g.nodes[g.active_node];
         let active_track = &self.lib.tracks[active_node.track];
         let active_key = active_track.key;
         let active_bin = (active_track.bpm * active_node.factor).round() as i32;
@@ -169,7 +183,7 @@ impl App {
             let mut p = p.clone();
             p.set_opacity(n.opacity);
             let t = &self.lib.tracks[n.track];
-            let played = self.played.contains(&t.path);
+            let played = self.played.contains(&t.path) && n.track != self.active;
             let hover = n.opacity > 0.5
                 && response.hover_pos().is_some_and(|mouse| {
                     field.contains(mouse)
@@ -216,7 +230,7 @@ impl App {
                     );
                 }
             }
-            if i == self.active {
+            if n.track == self.active {
                 let pulse = 0.5 + 0.5 * (time * 3.).sin();
                 p.circle_stroke(
                     at,
@@ -225,12 +239,12 @@ impl App {
                 );
                 ui.ctx().request_repaint_after(Duration::from_millis(32));
             }
-            if self.selected == Some(i) || hover {
+            if self.selected == Some(n.track) || hover {
                 p.circle_stroke(
                     at,
-                    r + if i == self.active { 3. } else { 6. },
+                    r + if n.track == self.active { 3. } else { 6. },
                     Stroke::new(
-                        if self.selected == Some(i) {
+                        if self.selected == Some(n.track) {
                             2.5_f32
                         } else {
                             1.
@@ -269,13 +283,9 @@ impl App {
         if self.cfg.art {
             self.art.draw(state, &p, field, covers);
         }
-        if response.double_clicked()
-            && let Some(i) = hovered
-        {
-            self.activate(i);
-            ui.ctx().request_repaint();
-        } else if response.clicked() {
-            self.selected = hovered;
+        // Selection only; activation follows deck loads in Serato.
+        if response.clicked() {
+            self.selected = hovered.map(|i| g.nodes[i].track);
         }
         if let Some(i) = hovered {
             let n = &self.graph.nodes[i];
@@ -305,7 +315,7 @@ impl App {
                     }
                     if n.missing {
                         ui.colored_label(WARNING, "No weighted genres");
-                    } else if self.graph.nodes[self.active].missing {
+                    } else if self.graph.nodes[self.graph.active_node].missing {
                         ui.label("Genre comparison unavailable");
                     } else {
                         ui.label(format!("{:.0}% genre match", 100. * n.sim));

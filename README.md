@@ -19,16 +19,16 @@ Omit the folder to reopen the last library or choose a new one. The scan include
 | --- | --- |
 | Browse BPM columns | Scroll or drag the canvas horizontally |
 | Select | Click a track or choose a search result |
-| Activate | Double-click a track or press Return on a selection |
+| Activate | Automatic — load the track onto a deck in Serato |
 | Recenter | Space |
 | Search | ⌘F, then arrows and Return |
 | Rescan | ⌘R |
 | Settings | ⌘, |
 | Dismiss or deselect | Esc |
 
-Each column represents a rounded BPM. Gaps show the count of skipped tempos. The blue pulse marks the active track; white marks a selection. Hover for the key, original BPM and genres. Switching tracks marks the previous track as played, with monochrome artwork and italic labels. This history lasts until you change folders or quit.
+Each column represents a rounded BPM. Gaps show the count of skipped tempos. The blue pulse marks the active track; white marks a selection. Hover for the key, original BPM and genres. Activation follows the latest deck load in Serato; there is no manual activate control. Tracks played in the current Serato session show monochrome artwork with italic labels, and **Settings → Appearance → Hide played tracks** removes them from view entirely (the loaded track always stays visible). Plays are sourced live from Serato's session history, so mid-session launches already reflect everything played tonight.
 
-Half/double-time mode keeps each native position and adds ×2 or ÷2 copies only in existing native columns. For example, a 120 BPM track can also appear at 60 and 240 BPM. Activate a copy to stay at its displayed tempo. Search lists each track once, at its native tempo. All copies share played status.
+Half/double-time mode keeps each native position and adds ×2 or ÷2 copies only in existing native columns. For example, a 120 BPM track can also appear at 60 and 240 BPM. Search lists each track once, at its native tempo. All copies share played status.
 
 Row 0 holds the active key. Clockwise wheel steps go up, counterclockwise steps go down. A mode change adds one step, with relative major above and relative minor below. By default the first three steps have separate rows and the outer bands combine all greater distances across two rows each. Choose **Settings → Compatibility → Separate key steps** to change this. The exact opposite wheel position goes in the lower group. Tracks crossing the wheel boundary fade out at one edge and reappear at the other.
 
@@ -50,7 +50,7 @@ Requirements:
 - macOS 27.3 or later: allow **Snapview Serato Bridge** to access only **Serato DJ Pro** under Privacy & Security → System & App Protection Override → Choose Apps. Use Settings → Serato → Request access.
 - Xcode command line tools to build the bundled bridge helper.
 
-Serato's catalog is opened read-only to resolve and verify file paths. Serato's own files are never written.
+Serato's catalog is opened read-only to resolve and verify file paths, follow deck loads and read the current session's played tracks. Serato's own files are never written.
 
 ## Checks
 

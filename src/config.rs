@@ -31,6 +31,7 @@ pub struct Config {
     pub fold: bool,
     pub separate_steps: u8,
     pub serato: bool,
+    pub hide_played: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -42,6 +43,7 @@ impl Default for Config {
             fold: false,
             separate_steps: 3,
             serato: true,
+            hide_played: false,
         }
     }
 }
@@ -92,6 +94,7 @@ mod tests {
         let mut cfg: Config = toml::from_str("fold = true").unwrap();
         assert!(cfg.fold);
         assert!(cfg.serato);
+        assert!(!cfg.hide_played);
         assert_eq!(cfg.separate_steps, 3);
         cfg.separate_steps = 1;
         assert_eq!(

@@ -4,7 +4,7 @@ use crate::{
     music::{Key, Weights},
 };
 use eframe::egui::{Vec2, lerp, vec2};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Signed compatibility distance. A change of mode costs one additional step.
 pub fn steps(key: Key, active: Key) -> i8 {
@@ -122,17 +122,26 @@ pub struct Graph {
     pub camera: f32,
     pub focus: f32,
     pub height: f32,
+    pub active_node: usize,
     key: Option<Key>,
     progress: f32,
     camera_motion: Option<(f32, f32)>,
 }
-fn appearances(tracks: &[Track], fold: bool) -> Vec<(usize, f32)> {
-    // Native nodes come first so library/search indices stay stable.
-    let mut result: Vec<_> = (0..tracks.len()).map(|i| (i, 1.)).collect();
+fn appearances(tracks: &[Track], fold: bool, hidden: &HashSet<usize>) -> Vec<(usize, f32)> {
+    // Native nodes come first; tempo copies follow. Hidden tracks are absent.
+    let mut result: Vec<_> = (0..tracks.len())
+        .filter(|i| !hidden.contains(i))
+        .map(|i| (i, 1.))
+        .collect();
     if fold {
+        // Column existence is a property of the whole library, so hidden
+        // tracks still count towards the native BPM bins.
         let bins: std::collections::HashSet<_> =
             tracks.iter().map(|t| t.bpm.round() as i32).collect();
         for (i, t) in tracks.iter().enumerate() {
+            if hidden.contains(&i) {
+                continue;
+            }
             let native = t.bpm.round() as i32;
             for factor in [0.5, 2.] {
                 let group = (t.bpm * factor).round() as i32;
@@ -146,20 +155,30 @@ fn appearances(tracks: &[Track], fold: bool) -> Vec<(usize, f32)> {
 }
 
 impl Graph {
-    pub fn track_index(&self, node: usize) -> usize {
-        self.nodes.get(node).map_or(node, |n| n.track)
+    /// The first node showing this track, which is always its native tempo.
+    pub fn node_for_track(&self, track: usize) -> Option<usize> {
+        self.nodes.iter().position(|n| n.track == track)
     }
     pub fn rebuild(
         &mut self,
         tracks: &[Track],
-        active: usize,
+        active_track: usize,
+        hidden: &HashSet<usize>,
         cfg: &Config,
         w: &Weights,
         height: f32,
     ) {
-        let copies = appearances(tracks, cfg.fold);
+        if tracks.is_empty() || active_track >= tracks.len() || hidden.contains(&active_track) {
+            return;
+        }
+        let copies = appearances(tracks, cfg.fold, hidden);
         let count = copies.len();
-        let a = &tracks[copies[active].0];
+        let active = copies
+            .iter()
+            .position(|&(t, _)| t == active_track)
+            .expect("the active track always keeps its native node");
+        let a = &tracks[active_track];
+        self.active_node = active;
         let fresh = self.nodes.len() != count || self.height != height;
         self.height = height;
         self.bands = bands(cfg, height);
@@ -167,13 +186,22 @@ impl Graph {
         let old_key = self.key.replace(a.key).unwrap_or(a.key);
         let old = std::mem::take(&mut self.columns);
         self.nodes.resize(count, Node::default());
+        // Copies share the genre readings of their native node, which always
+        // precedes them in the node list.
+        let mut native_of = vec![usize::MAX; tracks.len()];
+        for (i, &(track, _)) in copies.iter().enumerate() {
+            if native_of[track] == usize::MAX {
+                native_of[track] = i;
+            }
+        }
         let mut groups = BTreeMap::new();
         for (i, (track, factor)) in copies.into_iter().enumerate() {
             let t = &tracks[track];
-            let (sim, missing) = if i == track {
+            let native = native_of[track];
+            let (sim, missing) = if i == native {
                 (w.similarity(&t.genres, &a.genres), !w.usable(&t.genres))
             } else {
-                (self.nodes[track].sim, self.nodes[track].missing)
+                (self.nodes[native].sim, self.nodes[native].missing)
             };
             let n = &mut self.nodes[i];
             n.track = track;
@@ -369,24 +397,26 @@ mod tests {
     #[test]
     fn tempo() {
         let tracks = [track(Key(0, false), 70.), track(Key(4, true), 140.)];
+        let none = HashSet::<usize>::new();
         let mut g = Graph::default();
         let mut cfg = Config {
             fold: true,
             ..Default::default()
         };
-        for active in 0..4 {
-            g.rebuild(&tracks, active, &cfg, &Weights::default(), 720.);
+        for active in [0, 1] {
+            g.rebuild(&tracks, active, &none, &cfg, &Weights::default(), 720.);
             assert_eq!(g.nodes.len(), 4);
             assert_eq!(g.columns.len(), 2);
             for (i, factor) in [1., 1., 2., 0.5].into_iter().enumerate() {
                 assert_eq!(g.nodes[i].factor, factor);
                 assert_eq!(g.nodes[i].track, i % 2);
             }
-            assert_eq!(g.focus, g.nodes[active].target.x);
-            assert_eq!(g.nodes[active].target.y, 0.);
+            assert_eq!(g.nodes[g.active_node].track, active);
+            assert_eq!(g.focus, g.nodes[g.active_node].target.x);
+            assert_eq!(g.nodes[g.active_node].target.y, 0.);
         }
         cfg.fold = false;
-        g.rebuild(&tracks, 0, &cfg, &Weights::default(), 720.);
+        g.rebuild(&tracks, 0, &none, &cfg, &Weights::default(), 720.);
         assert_eq!(g.nodes.len(), 2);
         assert!(g.nodes.iter().all(|n| n.factor == 1.));
     }
@@ -394,7 +424,8 @@ mod tests {
     #[test]
     fn copies_require_native_columns() {
         let tracks = [60., 120., 240., 127., 140.2, 70.].map(|bpm| track(Key(0, false), bpm));
-        let copies = appearances(&tracks, true);
+        let none = HashSet::<usize>::new();
+        let copies = appearances(&tracks, true, &none);
         assert_eq!(
             &copies[tracks.len()..],
             &[(0, 2.), (1, 0.5), (1, 2.), (2, 0.5), (4, 0.5), (5, 2.)]
@@ -404,10 +435,10 @@ mod tests {
             fold: true,
             ..Default::default()
         };
-        g.rebuild(&tracks, 8, &cfg, &Weights::default(), 720.);
-        assert_eq!(g.track_index(8), 1);
+        g.rebuild(&tracks, 1, &none, &cfg, &Weights::default(), 720.);
+        assert_eq!(g.nodes[g.active_node].track, 1);
         assert_eq!(g.columns.len(), tracks.len());
-        let col = g.columns.iter().find(|c| c.bpm == 240).unwrap();
+        let col = g.columns.iter().find(|c| c.bpm == 120).unwrap();
         assert_eq!(g.camera, (col.left + col.right) / 2.);
     }
     #[test]
@@ -427,9 +458,17 @@ mod tests {
             .map(|i| track(Key(i % 12, false), if i < 82 { 128. } else { 134. }))
             .collect::<Vec<_>>();
         let mut g = Graph::default();
-        g.rebuild(&tracks, 3, &Config::default(), &Weights::default(), 720.);
+        let none = HashSet::<usize>::new();
+        g.rebuild(
+            &tracks,
+            3,
+            &none,
+            &Config::default(),
+            &Weights::default(),
+            720.,
+        );
         assert_eq!(g.columns[1].gap, 5);
-        assert_eq!(g.nodes[3].pos, vec2(g.camera, 0.));
+        assert_eq!(g.nodes[g.active_node].pos, vec2(g.camera, 0.));
         assert_eq!(g.bands.len(), 9);
         assert_eq!(g.nodes[7].band, g.nodes[8].band);
         assert_eq!(g.nodes[9].band, g.nodes[10].band);
@@ -468,14 +507,15 @@ mod tests {
                     ..Default::default()
                 };
                 let mut g = Graph::default();
+                let none = HashSet::<usize>::new();
                 for height in [350., 692., 940.] {
                     for active in [1, 0, 3] {
-                        g.rebuild(&tracks, active, &cfg, &Weights::default(), height);
+                        g.rebuild(&tracks, active, &none, &cfg, &Weights::default(), height);
                         for _ in 0..35 {
                             g.advance(1. / 60.);
                         }
                         assert_eq!(g.bands.len(), 3 + 2 * separate_steps as usize);
-                        assert_eq!(g.nodes[active].pos, vec2(g.camera, 0.));
+                        assert_eq!(g.nodes[g.active_node].pos, vec2(g.camera, 0.));
                         for (i, n) in g.nodes.iter().enumerate() {
                             let band = &g.bands[n.band];
                             assert!(
@@ -506,8 +546,17 @@ mod tests {
             .map(|i| track(Key(i, false), 120.))
             .collect::<Vec<_>>();
         let mut g = Graph::default();
-        let activate =
-            |g: &mut Graph, i| g.rebuild(&tracks, i, &Config::default(), &Weights::default(), 720.);
+        let none = HashSet::<usize>::new();
+        let activate = |g: &mut Graph, i| {
+            g.rebuild(
+                &tracks,
+                i,
+                &none,
+                &Config::default(),
+                &Weights::default(),
+                720.,
+            )
+        };
         activate(&mut g, 0);
         for (next, sign) in [(2, 1.), (0, -1.)] {
             activate(&mut g, next);
@@ -527,5 +576,30 @@ mod tests {
             assert!(g.nodes[6].opacity > 0.99);
             assert!(g.nodes[6].pos.y * sign < 0.);
         }
+    }
+
+    #[test]
+    fn hides_played_but_keeps_active() {
+        let tracks = (0..40)
+            .map(|i| track(Key(i % 12, false), 120.))
+            .collect::<Vec<_>>();
+        let mut g = Graph::default();
+        // The app never hides the active track; mirror that invariant here.
+        let hidden: HashSet<_> = [1, 5].into_iter().collect();
+        g.rebuild(
+            &tracks,
+            2,
+            &hidden,
+            &Config::default(),
+            &Weights::default(),
+            720.,
+        );
+        assert_eq!(g.nodes.len(), tracks.len() - hidden.len());
+        assert!(g.nodes.iter().all(|n| !hidden.contains(&n.track)));
+        assert_eq!(g.nodes[g.active_node].track, 2);
+        assert_eq!(g.nodes[g.active_node].pos, vec2(g.camera, 0.));
+        assert_eq!(g.node_for_track(2), Some(g.active_node));
+        assert_eq!(g.node_for_track(1), None);
+        assert_eq!(g.node_for_track(5), None);
     }
 }

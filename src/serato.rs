@@ -3,6 +3,7 @@ use eframe::egui::Context;
 use objc2_app_kit::NSWorkspace;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, Receiver, Sender},
@@ -207,6 +208,91 @@ fn check(db: &Connection, id: i64, query: &str) -> rusqlite::Result<Match> {
         }
         _ => Ok(Match::Ambiguous),
     }
+}
+
+/// Live view of Serato's session state, read from its catalog.
+#[derive(Clone, Default, PartialEq)]
+struct Snapshot {
+    /// Most recently loaded file and its load timestamp.
+    latest: Option<(PathBuf, i64)>,
+    /// Files Serato flags as played in the current session.
+    played: HashSet<PathBuf>,
+}
+
+/// Watches deck loads and session plays. Passive and read-only, so it runs
+/// regardless of the outgoing handoff setting.
+pub struct Watcher {
+    pub latest: Option<(PathBuf, i64)>,
+    pub played: HashSet<PathBuf>,
+    updates: Receiver<Snapshot>,
+}
+impl Watcher {
+    pub fn spawn(ctx: &Context) -> Self {
+        let (tx, updates) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut last = Snapshot::default();
+            loop {
+                // Read errors are transient (Serato busy or starting); the
+                // previous snapshot stays in force until the catalog recovers.
+                if let Ok(snapshot) = read_status() {
+                    if snapshot != last {
+                        last = snapshot.clone();
+                        if tx.send(snapshot).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                    std::thread::sleep(Duration::from_millis(1000));
+                } else {
+                    std::thread::sleep(Duration::from_millis(5000));
+                }
+            }
+        });
+        Self {
+            latest: None,
+            played: Default::default(),
+            updates,
+        }
+    }
+
+    /// Apply pending updates; reports (latest changed, played changed).
+    pub fn refresh(&mut self) -> (bool, bool) {
+        let mut changed = (false, false);
+        for snapshot in self.updates.try_iter() {
+            changed.0 |= snapshot.latest != self.latest;
+            changed.1 |= snapshot.played != self.played;
+            self.latest = snapshot.latest;
+            self.played = snapshot.played;
+        }
+        changed
+    }
+}
+
+fn read_status() -> Result<Snapshot, String> {
+    let db = catalog()?;
+    let latest = db
+        .query_row(
+            "SELECT a.portable_id, e.start_time FROM history_entry e JOIN asset a ON a.id = e.asset_id ORDER BY e.start_time DESC, e.rowid DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    PathBuf::from("/").join(r.get::<_, String>(0)?),
+                    r.get::<_, i64>(1)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let played = db
+        .prepare("SELECT portable_id FROM asset WHERE dj_recently_played != 0")
+        .map_err(|e| e.to_string())?
+        .query_map([], |r| Ok(PathBuf::from("/").join(r.get::<_, String>(0)?)))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .collect();
+    Ok(Snapshot { latest, played })
 }
 
 fn select(path: &Path, stop: &Receiver<()>, progress: impl Fn(&'static str)) -> Outcome {
