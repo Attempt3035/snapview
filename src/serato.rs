@@ -243,6 +243,17 @@ fn select(path: &Path, stop: &Receiver<()>, progress: impl Fn(&'static str)) -> 
             return Ok("Verified in Serato");
         }
         if !confirmed && matches!(state, Match::Unique | Match::Selected) {
+            // Let the filtered list settle before committing, mirroring the
+            // timing of a manual search followed by Return.
+            wait(stop, 220)?;
+            if !frontmost(&pid) {
+                return Err("Serato lost focus".into());
+            }
+            state =
+                check(&db, id, &query).map_err(|e| format!("Cannot verify Serato search: {e}"))?;
+            if !matches!(state, Match::Unique | Match::Selected) {
+                continue;
+            }
             bridge(&["confirm", &pid])?;
             confirmed = true;
         }
