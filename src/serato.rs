@@ -113,8 +113,8 @@ fn catalog() -> Result<Connection, String> {
     Ok(db)
 }
 
-// Resolve the local file before sending keys. Fail closed on duplicate,
-// missing or unsupported paths instead of approximating by artist/title.
+// Resolve the local file to its Serato entry, then search by the track's
+// title and artist. Fail closed on duplicate, missing or mismatched paths.
 fn lookup(db: &Connection, path: &Path) -> Result<(i64, String), String> {
     let portable = path
         .strip_prefix("/")
@@ -122,21 +122,41 @@ fn lookup(db: &Connection, path: &Path) -> Result<(i64, String), String> {
         .and_then(Path::to_str)
         .ok_or("Invalid music path")?;
     let mut stmt = db
-        .prepare("SELECT id,file_name FROM asset WHERE portable_id=?1 AND is_missing=0 LIMIT 2")
+        .prepare("SELECT id,file_name,name,artist FROM asset WHERE portable_id=?1 AND is_missing=0 LIMIT 2")
         .map_err(|e| e.to_string())?;
     let matches = stmt
         .query_map([portable], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
         .map_err(|e| e.to_string())?;
-    match matches.as_slice() {
-        [(id, name)] if Some(name.as_str()) == path.file_name().and_then(|s| s.to_str()) => {
-            Ok((*id, name.clone()))
-        }
-        [] => Err("File not found in the Serato library".into()),
-        _ => Err("Serato path is ambiguous or mismatched".into()),
+    let [(id, file_name, title, artist)] = matches.as_slice() else {
+        return Err(if matches.is_empty() {
+            "File not found in the Serato library".into()
+        } else {
+            "Serato path is ambiguous or mismatched".into()
+        });
+    };
+    if Some(file_name.as_str()) != path.file_name().and_then(|s| s.to_str()) {
+        return Err("Serato path is ambiguous or mismatched".into());
     }
+    // Title and artist come from Serato's own catalog, so the query matches
+    // exactly what it indexed. Blank metadata falls back to the filename.
+    let terms: String = format!("{title} {artist}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = if terms.is_empty() {
+        file_name.trim()
+    } else {
+        terms.as_str()
+    };
+    Ok((*id, query.to_owned()))
 }
 
 #[derive(Debug, PartialEq)]
@@ -241,7 +261,7 @@ mod tests {
     fn catalog() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE asset(id INTEGER PRIMARY KEY, portable_id TEXT, file_name TEXT, is_missing INTEGER);
+            "CREATE TABLE asset(id INTEGER PRIMARY KEY, portable_id TEXT, file_name TEXT, name TEXT, artist TEXT, is_missing INTEGER);
              CREATE TABLE assetlist_context(id INTEGER PRIMARY KEY, source_type INTEGER, source_table TEXT, filter_raw_text TEXT, is_active INTEGER);
              CREATE TABLE selection_asset(assetlist_id INTEGER, asset_id INTEGER);
              CREATE TABLE anonymous_table_9(asset_id INTEGER PRIMARY KEY, is_visible INTEGER);",
@@ -252,30 +272,53 @@ mod tests {
     fn resolves_paths_strictly() {
         let db = catalog();
         db.execute(
-            "INSERT INTO asset VALUES(5,'Users/x/Music/A.flac','A.flac',0)",
+            "INSERT INTO asset VALUES(5,'Users/x/Music/A.flac','A.flac','Lose Yourself','Eminem',0)",
             [],
         )
         .unwrap();
         assert_eq!(
-            lookup(&db, Path::new("/Users/x/Music/A.flac")).unwrap().0,
-            5
+            lookup(&db, Path::new("/Users/x/Music/A.flac")).unwrap(),
+            (5, "Lose Yourself Eminem".to_owned())
         );
         assert_eq!(
             lookup(&db, Path::new("/Users/x/Music/B.flac")).unwrap_err(),
             "File not found in the Serato library"
         );
         db.execute(
-            "INSERT INTO asset VALUES(6,'Users/x/Music/A.flac','A.flac',0)",
+            "INSERT INTO asset VALUES(6,'Users/x/Music/A.flac','A.flac','Lose Yourself','Eminem',0)",
             [],
         )
         .unwrap();
         assert!(lookup(&db, Path::new("/Users/x/Music/A.flac")).is_err());
     }
     #[test]
+    fn builds_title_artist_queries() {
+        let db = catalog();
+        for (file, name, artist, query) in [
+            ("B.flac", "Nightmare", "", "Nightmare"),
+            ("C.flac", "", "Halsey", "Halsey"),
+            ("D.flac", "", "", "D.flac"),
+            ("E.flac", "  Foo   Bar ", "X  Y", "Foo Bar X Y"),
+        ] {
+            db.execute(
+                "INSERT INTO asset VALUES(NULL,?1,?2,?3,?4,0)",
+                rusqlite::params![format!("Users/x/Music/{file}"), file, name, artist],
+            )
+            .unwrap();
+            assert_eq!(
+                lookup(&db, Path::new(&format!("/Users/x/Music/{file}")))
+                    .unwrap()
+                    .1,
+                query,
+                "{file}"
+            );
+        }
+    }
+    #[test]
     fn verifies_search_results() {
         let db = catalog();
         db.execute(
-            "INSERT INTO asset VALUES(5,'Users/x/Music/A.flac','A.flac',0)",
+            "INSERT INTO asset VALUES(5,'Users/x/Music/A.flac','A.flac','Lose Yourself','Eminem',0)",
             [],
         )
         .unwrap();

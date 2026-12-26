@@ -40,9 +40,9 @@ Settings → Compatibility adjusts the overall influence and individual genre we
 
 ## Serato DJ Pro
 
-Selections can be handed off to Serato instead of loading decks manually. Enable it under **Settings → Serato** (on by default). Select a track in snapview, then switch to Serato within two minutes. snapview searches the All library for that exact filename and confirms the row; the search stays in place so your controller's Load button works normally. Nothing is ever loaded or played automatically.
+Selections can be handed off to Serato instead of loading decks manually. Enable it under **Settings → Serato** (on by default). Select a track in snapview, then switch to Serato within two minutes. snapview searches the All library by the track's title and artist and confirms the exact file row; the search stays in place so your controller's Load button works normally. Nothing is ever loaded or played automatically.
 
-The handoff waits until Serato is frontmost, so browsing in snapview is uninterrupted. The header indicator shows the queue state and any problems. Failures are conservative: duplicate or missing files, ambiguous results and lost focus all stop with a warning instead of guessing.
+The handoff waits until Serato is frontmost, so browsing in snapview is uninterrupted. The header indicator shows the queue state and any problems. Failures are conservative: duplicate or missing files, ambiguous results and lost focus all stop with a warning instead of guessing. Searches use the title and artist recorded in Serato's own catalog, falling back to the filename when both are blank.
 
 Requirements:
 
