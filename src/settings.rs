@@ -337,9 +337,19 @@ impl App {
                 }
             }
             ui.add_space(6.);
-            ui.label(format!("Control port: {}", serving.addr));
+            let lan = remote::discovery::lan_addresses(&serving.addr);
+            if lan.is_empty() {
+                ui.label(format!("Control port: {}", serving.addr));
+            } else {
+                ui.label(format!("Connect manually at {}", lan.join(" or ")));
+            }
             ui.label(format!(
-                "Discovery: UDP port {DISCOVERY_PORT} on the LAN (allow it through the firewall)."
+                "Control port {} stays the same across restarts while available; discovery uses UDP {DISCOVERY_PORT}.",
+                serving
+                    .addr
+                    .rsplit_once(':')
+                    .map(|(_, p)| p)
+                    .unwrap_or(&serving.addr)
             ));
             ui.separator();
             ui.strong("Paired clients");
@@ -519,13 +529,24 @@ impl App {
                 ui.separator();
                 ui.strong("Saved pairings");
                 for (remote_id, paired) in pairings {
+                    // Prefer the address discovery currently advertises for
+                    // this remote: its control port can change after the
+                    // remote restarts, while the saved last_addr may be the
+                    // old port (connecting there gives "connection refused").
+                    let addr = self
+                        .remote
+                        .discovered
+                        .iter()
+                        .find(|d| d.remote_id == remote_id)
+                        .map(|d| d.addr.clone())
+                        .unwrap_or_else(|| paired.last_addr.clone());
                     ui.horizontal(|ui| {
-                        ui.label(format!("{}  {}", paired.name, paired.last_addr));
+                        ui.label(format!("{}  {}", paired.name, addr));
                         if ui
-                            .add_enabled(!paired.last_addr.is_empty(), Button::new("Connect"))
+                            .add_enabled(!addr.is_empty(), Button::new("Connect"))
                             .clicked()
                         {
-                            let (addr, token) = (paired.last_addr.clone(), paired.token.clone());
+                            let (addr, token) = (addr.clone(), paired.token.clone());
                             self.connect_to_remote(ctx, addr, AuthMethod::Token(token));
                         }
                         if ui.small_button("Forget").clicked() {
@@ -548,26 +569,34 @@ impl App {
                         .desired_width(150.),
                 );
                 if ui.button("Connect").clicked() {
-                    let addr = self.remote.manual_addr.trim().to_owned();
-                    let token = self
-                        .remote
-                        .paired_remotes
-                        .values()
-                        .find(|p| p.last_addr == addr)
-                        .map(|p| p.token.clone());
                     let digits: String = self
                         .remote
                         .pair_code
                         .chars()
                         .filter(|c| c.is_ascii_digit())
                         .collect();
-                    if let Some(token) = token {
-                        self.connect_to_remote(ctx, addr, AuthMethod::Token(token));
-                    } else if digits.len() == 8 {
-                        self.connect_to_remote(ctx, addr, AuthMethod::Code(digits));
-                    } else {
-                        self.remote.connect_error =
-                            Some("Enter an 8-digit pairing code for an unpaired remote.".into());
+                    match remote::parse_manual_addr(&self.remote.manual_addr) {
+                        Err(e) => self.remote.connect_error = Some(e),
+                        Ok(addr) => {
+                            let token = self
+                                .remote
+                                .paired_remotes
+                                .values()
+                                .find(|p| {
+                                    p.last_addr == addr
+                                        || p.last_addr == self.remote.manual_addr.trim()
+                                })
+                                .map(|p| p.token.clone());
+                            if let Some(token) = token {
+                                self.connect_to_remote(ctx, addr, AuthMethod::Token(token));
+                            } else if digits.len() == 8 {
+                                self.connect_to_remote(ctx, addr, AuthMethod::Code(digits));
+                            } else {
+                                self.remote.connect_error = Some(
+                                    "Enter an 8-digit pairing code for an unpaired remote.".into(),
+                                );
+                            }
+                        }
                     }
                 }
             });

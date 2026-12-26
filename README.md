@@ -65,7 +65,7 @@ Only one client can be attached to a remote at a time; extra clients stay paired
 
 Notes:
 
-- Discovery uses UDP port 47821; the remote also listens on an ephemeral TCP port advertised over discovery. Allow these through your firewall, and make sure both machines are on the same network (or use the manual `IP:port` field when broadcast discovery is blocked).
+- Discovery uses UDP port 47821 and the remote listens on TCP port 47822 (falling back to an ephemeral port if 47822 is already taken; the actual port is always advertised over discovery and shown in the Remote tab, and stays stable across normal remote restarts so saved pairings reconnect). Allow UDP 47821 and TCP 47822 through your firewall, and make sure both machines are on the same network (or use the manual `IP:port` field shown in the remote's Remote tab when broadcast discovery is blocked).
 - Traffic is **plaintext** on the LAN, protected only by the pairing code/token. Pair only on networks you trust. No audio files or absolute file paths are transferred — metadata, thumbnails and display labels only.
 - Caches live in snapview's data directory (`remote/clients/<id>/…` on the remote, `client/…` for saved pairings on the follower). Token files are written owner-only.
 - On Linux there is no Serato tab: a Linux instance is best used as the remote. A Linux follower works too, minus Serato handoff/watcher features.

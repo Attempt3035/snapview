@@ -107,6 +107,55 @@ impl Default for RemoteController {
     }
 }
 
+/// Validate a manually entered remote address (`IP:port`). Rejects the
+/// remote's wildcard listen address and the UDP discovery port with a
+/// specific hint instead of letting TCP fail with a bare "connection
+/// refused (os error 61)".
+pub fn parse_manual_addr(input: &str) -> Result<String, String> {
+    let addr = input.trim();
+    if addr.is_empty() {
+        return Err("Enter the remote's IP:port (shown in its Remote tab).".into());
+    }
+    let Some((host_part, port_part)) = addr.rsplit_once(':') else {
+        return Err("Enter both IP and port, e.g. 192.168.1.20:47822.".into());
+    };
+    let port: u16 = port_part
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "The port must be a number from 1 to 65535.".to_owned())?;
+    let (host, bracketed) = if let Some(rest) = host_part.strip_prefix('[') {
+        (
+            rest.strip_suffix(']')
+                .ok_or_else(|| "Malformed IPv6 address.".to_owned())?,
+            true,
+        )
+    } else {
+        (host_part, false)
+    };
+    if host.is_empty() {
+        return Err("Enter the remote's LAN IP before the colon.".into());
+    }
+    if host == "0.0.0.0" || host == "::" {
+        return Err(
+            "0.0.0.0 is only the remote's listen address. Use the remote machine's LAN IP:port shown in its Remote tab."
+                .into(),
+        );
+    }
+    if port == protocol::DISCOVERY_PORT {
+        return Err(format!(
+            "Port {} is UDP discovery. Use the control port shown in the remote's Remote tab (usually {}).",
+            protocol::DISCOVERY_PORT,
+            protocol::CONTROL_PORT
+        ));
+    }
+    if bracketed || host.contains(':') {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
 impl RemoteController {
     pub fn new() -> Self {
         let store = Store::default_root();
@@ -169,9 +218,14 @@ impl RemoteController {
         if self.mode != Mode::Local || self.server_tx.is_some() {
             return;
         }
+        // Prefer a stable control port so saved pairings and auto-reconnect
+        // keep working across remote restarts. spawn_server retries briefly
+        // and falls back to an ephemeral port if it is unavailable; discovery
+        // advertises whichever port is actually bound.
+        let bind = format!("0.0.0.0:{}", protocol::CONTROL_PORT);
         let (tx, rx) = server::spawn_server(
             self.store.clone(),
-            "0.0.0.0:0",
+            &bind,
             protocol::DISCOVERY_PORT,
             Some(ctx.clone()),
         );
@@ -418,6 +472,8 @@ impl RemoteController {
                     ClientEvent::Discovered(list) => {
                         self.discovered = list;
                         self.scanning = false;
+                        // Discovery refreshes saved pairings' addresses.
+                        self.paired_remotes = self.store.load_paired_remotes();
                     }
                     ClientEvent::Connecting => {
                         self.mode = Mode::Connecting;
@@ -925,5 +981,115 @@ mod extra_loopback_tests {
         }
         tx2.send(ServerCmd::Stop).ok();
         let _ = Path::new("/music/a.flac");
+    }
+
+    #[test]
+    fn saved_pairing_reconnects_after_remote_restart_on_stable_port() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr = format!("127.0.0.1:{port}");
+        let base = std::env::temp_dir().join(format!("snapview-stable-{}", rand::random::<u64>()));
+        let server_store = Store::new(base.join("server"));
+        let client_store = Store::new(base.join("client"));
+        let (lib, _id) = sample_library();
+
+        let (stx, srx) = spawn_server(server_store.clone(), &addr, 0, None);
+        let code = match srx.recv_timeout(Duration::from_secs(5)) {
+            Ok(ServerEvent::Started {
+                addr: got, code, ..
+            }) => {
+                assert_eq!(got, addr, "server must bind the requested stable port");
+                code
+            }
+            _ => panic!("server 1 did not start"),
+        };
+        let (ctx, crx) = spawn_client(client_store.clone(), None);
+        ctx.send(ClientCmd::Connect {
+            addr: addr.clone(),
+            method: AuthMethod::Code(code),
+            payload: Some(ClientPayload {
+                library: lib.clone(),
+                folder_label: Some("music".into()),
+                has_folder: true,
+            }),
+            state: follower_state(),
+        })
+        .unwrap();
+        wait_connected(&crx);
+        let paired = client_store
+            .load_paired_remotes()
+            .into_values()
+            .next()
+            .expect("pairing saved");
+        assert_eq!(paired.last_addr, addr);
+        let token = paired.token;
+
+        // Remote stops: client disconnects.
+        stx.send(ServerCmd::Stop).unwrap();
+        let mut stopped = false;
+        while let Ok(ev) = crx.recv_timeout(Duration::from_secs(5)) {
+            if matches!(ev, ClientEvent::Disconnected(_)) {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "client must see the remote stop");
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Remote restarts on the same store and the same (stable) address.
+        let (stx2, srx2) = spawn_server(server_store.clone(), &addr, 0, None);
+        match srx2.recv_timeout(Duration::from_secs(5)) {
+            Ok(ServerEvent::Started { addr: got, .. }) => {
+                assert_eq!(got, addr, "restart must keep the stable port")
+            }
+            _ => panic!("server 2 did not start on the saved address"),
+        }
+
+        // Connecting to the saved pairing (address + token) needs no code.
+        ctx.send(ClientCmd::Connect {
+            addr: addr.clone(),
+            method: AuthMethod::Token(token),
+            payload: Some(ClientPayload {
+                library: lib,
+                folder_label: Some("music".into()),
+                has_folder: true,
+            }),
+            state: follower_state(),
+        })
+        .unwrap();
+        wait_connected(&crx);
+        stx2.send(ServerCmd::Stop).ok();
+        ctx.send(ClientCmd::Shutdown).ok();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::parse_manual_addr;
+
+    #[test]
+    fn manual_addr_validation() {
+        assert_eq!(
+            parse_manual_addr(" 192.168.1.20:47822 ").unwrap(),
+            "192.168.1.20:47822"
+        );
+        assert_eq!(parse_manual_addr("[::1]:47822").unwrap(), "[::1]:47822");
+        for (input, needle) in [
+            ("", "ip:port"),
+            ("192.168.1.20", "port"),
+            ("192.168.1.20:0", "port"),
+            ("192.168.1.20:abc", "port"),
+            ("0.0.0.0:47822", "0.0.0.0"),
+            ("192.168.1.20:47821", "discovery"),
+        ] {
+            let err = parse_manual_addr(input).unwrap_err();
+            assert!(
+                err.to_lowercase().contains(needle),
+                "{input:?} -> {err:?} should mention {needle:?}"
+            );
+        }
     }
 }

@@ -72,6 +72,7 @@ enum ReaderIn {
 
 struct Stored {
     addr: String,
+    remote_id: String,
     token: Option<String>,
     code: Option<String>,
     snapshot: Option<snapshot::SnapshotPayload>,
@@ -203,6 +204,7 @@ enum AttemptError {
 }
 
 struct AttemptSuccess {
+    remote_id: String,
     remote_name: String,
     token: Option<String>,
     writer: mpsc::SyncSender<OutFrame>,
@@ -331,6 +333,11 @@ pub fn spawn_client(
         let mut in_flight_gen: Option<u64> = None;
         let cover_gen = Arc::new(AtomicU64::new(0));
         let cover_inflight = Arc::new(AtomicUsize::new(0));
+        // Background "find this remote again" lookups after failed
+        // reconnects (e.g. the remote restarted on a different port).
+        let (reloc_tx, reloc_rx) = mpsc::channel::<(String, Option<discovery::RawDiscovery>)>();
+        let mut relocating = false;
+        let mut last_relocate: Option<Instant> = None;
 
         // Closure-like attempt as a block via macro-free helper fn below is
         // awkward with captures; inline a function through a struct-free loop:
@@ -463,6 +470,39 @@ pub fn spawn_client(
                 }
             }
 
+            // Relocation lookups finished (they run on their own threads so
+            // the reconnect timer and Disconnect stay responsive).
+            while let Ok((want_id, found)) = reloc_rx.try_recv() {
+                relocating = false;
+                let Some(found) = found else { continue };
+                if writer.is_some() {
+                    continue;
+                }
+                let Some(st) = &mut stored else { continue };
+                if st.remote_id != want_id || st.remote_id != found.remote_id {
+                    continue;
+                }
+                let new_addr = found.addr.to_string();
+                if new_addr != st.addr {
+                    st.addr = new_addr.clone();
+                    if let Some(mut p) = store.load_paired_remote(&st.remote_id) {
+                        p.last_addr = new_addr.clone();
+                        p.name = found.remote_name.clone();
+                        let _ = store.save_paired_remote(&st.remote_id, p);
+                    }
+                    backoff = Duration::from_secs(1);
+                    reconnect_at = Some(Instant::now());
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        ClientEvent::Reconnecting(format!(
+                            "Found {} at {new_addr}; reconnecting…",
+                            found.remote_name
+                        )),
+                    );
+                }
+            }
+
             // Finished connect attempts (run on their own threads).
             while let Ok(done) = attempt_rx.try_recv() {
                 if in_flight_gen == Some(done.generation) {
@@ -477,10 +517,15 @@ pub fn spawn_client(
                     Ok(success) => {
                         backoff = Duration::from_secs(1);
                         reconnect_at = None;
+                        relocating = false;
+                        last_relocate = None;
+                        let remote_id = success.remote_id;
                         let remote_name = success.remote_name;
                         let new_token = success.token;
                         writer = Some(success.writer);
                         if let Some(st) = &mut stored {
+                            st.remote_id = remote_id;
+                            st.addr = done.addr.clone();
                             st.ever_connected = true;
                             if new_token.is_some() {
                                 st.token = new_token.clone();
@@ -520,6 +565,33 @@ pub fn spawn_client(
                                 backoff = Duration::from_secs(1);
                             }
                             reconnect_at = Some(Instant::now() + backoff);
+                            // The remote may have restarted on another port
+                            // or address; look it up by its stable id and
+                            // retry there. Throttled so an offline remote is
+                            // not scanned constantly.
+                            let due =
+                                last_relocate.is_none_or(|t| t.elapsed() > Duration::from_secs(8));
+                            if !relocating
+                                && due
+                                && let Some(st) = stored.as_ref()
+                                && !st.remote_id.is_empty()
+                            {
+                                relocating = true;
+                                last_relocate = Some(Instant::now());
+                                let cid = client_id.clone();
+                                let rid = st.remote_id.clone();
+                                let hint = st.addr.clone();
+                                let rtx = reloc_tx.clone();
+                                std::thread::spawn(move || {
+                                    let found = discovery::find_remote(
+                                        &cid,
+                                        &rid,
+                                        &hint,
+                                        Duration::from_millis(1500),
+                                    );
+                                    let _ = rtx.send((rid, found));
+                                });
+                            }
                         } else {
                             stored = None;
                             emit(
@@ -527,7 +599,9 @@ pub fn spawn_client(
                                 &ctx,
                                 ClientEvent::AuthFailed {
                                     code: "Unreachable".into(),
-                                    message: format!("Could not reach remote: {msg}"),
+                                    message: format!(
+                                        "Could not reach remote: {msg}. Check that \"Use as remote\" is running there and that the address is current."
+                                    ),
                                 },
                             );
                         }
@@ -587,7 +661,20 @@ pub fn spawn_client(
                     let cid = client_id.clone();
                     std::thread::spawn(move || {
                         let raws = discovery::scan(&cid, Duration::from_millis(1800));
-                        let paired = store2.load_paired_remotes();
+                        let mut paired = store2.load_paired_remotes();
+                        // Keep saved pairings pointing at the address the
+                        // remote currently advertises (its control port can
+                        // change after a restart).
+                        for r in &raws {
+                            let addr = r.addr.to_string();
+                            if let Some(p) = paired.get_mut(&r.remote_id)
+                                && p.last_addr != addr
+                            {
+                                p.last_addr = addr.clone();
+                                p.name = r.remote_name.clone();
+                                let _ = store2.save_paired_remote(&r.remote_id, p.clone());
+                            }
+                        }
                         let list: Vec<DiscoveredRemote> = raws
                             .into_iter()
                             .map(|r| DiscoveredRemote {
@@ -634,6 +721,7 @@ pub fn spawn_client(
                     };
                     stored = Some(Stored {
                         addr: addr.clone(),
+                        remote_id: String::new(),
                         token,
                         code,
                         snapshot: None,
@@ -814,7 +902,6 @@ fn attempt_connect(
             let _ = store.save_paired_remote(&remote_id, p);
         }
     }
-    let _ = remote_id;
     let writer_stream = stream
         .try_clone()
         .map_err(|e| AttemptError::Transport(e.to_string()))?;
@@ -828,6 +915,7 @@ fn attempt_connect(
         ctx.clone(),
     );
     Ok(AttemptSuccess {
+        remote_id,
         remote_name,
         token,
         writer: wtx,

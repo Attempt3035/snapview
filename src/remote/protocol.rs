@@ -8,6 +8,10 @@ use std::path::Path;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DISCOVERY_PORT: u16 = 47821;
+/// Preferred TCP control port. A stable port keeps saved pairings and
+/// auto-reconnect working across remote restarts; if it is unavailable the
+/// server falls back to an ephemeral port advertised over discovery.
+pub const CONTROL_PORT: u16 = 47822;
 pub const DISCOVERY_MAGIC: &str = "snapview-remote-v1";
 
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;

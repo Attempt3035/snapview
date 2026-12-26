@@ -247,6 +247,35 @@ fn spawn_writer(mut stream: TcpStream, rx: Receiver<OutFrame>) {
     });
 }
 
+/// Bind the control listener. A fixed preferred port is retried briefly
+/// (a previous remote's accept thread may still be releasing it during a
+/// quick stop→start) and then falls back to an ephemeral port so serving
+/// still starts if another app holds the preferred port. Discovery and the
+/// Remote tab always advertise the actual port.
+fn bind_listener(bind_addr: &str) -> std::io::Result<TcpListener> {
+    bind_listener_with_retries(bind_addr, 6)
+}
+
+fn bind_listener_with_retries(bind_addr: &str, attempts: u32) -> std::io::Result<TcpListener> {
+    let mut last_err = None;
+    for attempt in 0..attempts.max(1) {
+        match TcpListener::bind(bind_addr) {
+            Ok(l) => return Ok(l),
+            Err(e) => last_err = Some(e),
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let host = bind_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or("0.0.0.0");
+    TcpListener::bind(format!("{host}:0")).map_err(|_| {
+        last_err.unwrap_or_else(|| std::io::Error::other("could not bind control listener"))
+    })
+}
+
 pub fn spawn_server(
     store: Store,
     bind_addr: &str,
@@ -256,7 +285,7 @@ pub fn spawn_server(
     let (cmd_tx, cmd_rx) = mpsc::channel::<ServerCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<ServerEvent>();
 
-    let listener = match TcpListener::bind(bind_addr) {
+    let listener = match bind_listener(bind_addr) {
         Ok(l) => l,
         Err(e) => {
             // Report instead of panicking the UI thread; the caller stays in
@@ -1018,5 +1047,24 @@ fn cleanup(
         emit(ev, ctx, ServerEvent::Detached { generation });
         let clients = clients_now(store, shared);
         emit(ev, ctx, ServerEvent::ClientsChanged(clients));
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn preferred_port_is_used_when_free_and_ephemeral_when_taken() {
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap().port();
+        let l = bind_listener_with_retries(&format!("127.0.0.1:{taken}"), 1).unwrap();
+        assert_ne!(l.local_addr().unwrap().port(), taken);
+
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = free.local_addr().unwrap().port();
+        drop(free);
+        let l2 = bind_listener_with_retries(&format!("127.0.0.1:{free_port}"), 1).unwrap();
+        assert_eq!(l2.local_addr().unwrap().port(), free_port);
     }
 }
