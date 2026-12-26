@@ -3,13 +3,17 @@ name = "snapview"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "snapview"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "clipboard", "x11", "wayland", "system_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu"] }
 egui-wgpu = "0.38.1"
 lofty = "0.26.0"
 id3 = "1.17.6"
 image = { version = "0.25.10", default-features = false, features = ["jpeg","png","webp","gif"] }
-rfd = "0.18.0"
 rand = "0.10.5"
 directories = "6.0.0"
 walkdir = "3.1.1"
@@ -22,11 +26,43 @@ sha2 = "0.10"
 hostname = "0.4"
 if-addrs = "0.14"
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "x11", "wayland", "system_fonts"] }
+rfd = "0.18.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["android-native-activity"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = {version="0.3.2",default-features=false,features=["std","NSRunningApplication","NSWorkspace","libc"]}
 objc2 = "0.6.5"
 rusqlite = "0.44.0"
 tempfile = "3.27.0"
+
+[package.metadata.android]
+package = "com.example.snapview"
+build_targets = ["aarch64-linux-android"]
+apk_name = "snapview"
+strip = "strip"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 36
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[package.metadata.android.application]
+label = "Snapview"
+theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+extract_native_libs = true
+
+[package.metadata.android.application.activity]
+label = "Snapview"
+orientation = "landscape"
+exported = true
+config_changes = "orientation|keyboardHidden|screenSize|screenLayout|uiMode|smallestScreenSize|density|fontScale"
 
 [profile.dev.package."*"]
 opt-level = 1

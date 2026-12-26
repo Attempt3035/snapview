@@ -1,2 +1,9 @@
 /target
 .DS_Store
+# Android signing material (never commit; updates break without it)
+*.keystore
+*.keystore.bak
+*.jks
+*.p12
+keystore-password.txt
+android/keystore-password.txt

@@ -25,9 +25,14 @@ impl App {
         if tab == Tab::Serato && !serato::SUPPORTED {
             tab = Tab::Library;
         }
+        let settings_width = if cfg!(target_os = "android") {
+            (ctx.content_rect().width() - 16.).clamp(280., 660.)
+        } else {
+            660.
+        };
         let window = Window::new("Settings")
             .open(&mut open)
-            .default_width(660.)
+            .default_width(settings_width)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .resizable(false)
             .collapsible(false);
@@ -36,7 +41,12 @@ impl App {
     }
     fn settings_content(&mut self, ui: &mut Ui, tab: &mut Tab) {
         let ctx = ui.ctx().clone();
-        ui.set_width(656.);
+        let content_width = if cfg!(target_os = "android") {
+            (ctx.content_rect().width() - 20.).clamp(276., 656.)
+        } else {
+            656.
+        };
+        ui.set_width(content_width);
         ui.horizontal(|ui| {
             let mut tabs = vec![
                 (Tab::Library, "Library"),
@@ -57,7 +67,9 @@ impl App {
         match tab {
             Tab::Library => {
                 ui.strong("Music folder");
-                if self.remote.is_serving() {
+                if cfg!(target_os = "android") {
+                    // Remote-only: no local folder to show.
+                } else if self.remote.is_serving() {
                     ui.label(format!(
                         "{} (client library)",
                         self.remote_folder_label
@@ -76,28 +88,36 @@ impl App {
                 if self.remote.is_following() || self.remote.is_connecting() {
                     ui.colored_label(MUTED, "Read-only while following a remote.");
                 }
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(self.remote.is_local(), Button::new("Choose folder…"))
-                        .clicked()
-                    {
-                        self.pick(&ctx);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.remote.is_local()
-                                && self.scan.is_none()
-                                && self.cfg.folder.is_some(),
-                            Button::new(format!("Rescan    {}R", mod_key())),
-                        )
-                        .clicked()
-                    {
-                        self.open(self.cfg.folder.clone().unwrap(), &ctx);
-                    }
-                    if self.scan.is_some() {
-                        ui.spinner();
-                    }
-                });
+                if cfg!(target_os = "android") {
+                    ui.colored_label(
+                        MUTED,
+                        "Android runs as a remote screen only: the library lives on the follower computer.",
+                    );
+                }
+                if !cfg!(target_os = "android") {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(self.remote.is_local(), Button::new("Choose folder…"))
+                            .clicked()
+                        {
+                            self.pick(&ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                self.remote.is_local()
+                                    && self.scan.is_none()
+                                    && self.cfg.folder.is_some(),
+                                Button::new(format!("Rescan    {}R", mod_key())),
+                            )
+                            .clicked()
+                        {
+                            self.open(self.cfg.folder.clone().unwrap(), &ctx);
+                        }
+                        if self.scan.is_some() {
+                            ui.spinner();
+                        }
+                    });
+                }
                 let total = self.lib.tracks.len();
                 let excluded = self.lib.excluded.len();
                 let missing = self
@@ -424,7 +444,11 @@ impl App {
         }
         // Local.
         ui.strong("Remote connection");
-        ui.label("Use this machine as the selection screen (remote), or connect it to a remote to follow one (follower).");
+        ui.label(if cfg!(target_os = "android") {
+            "Use this device as the selection screen (remote). Pair the follower computer with the code shown here."
+        } else {
+            "Use this machine as the selection screen (remote), or connect it to a remote to follow one (follower)."
+        });
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(self.scan.is_none(), Button::new("Use as remote"))
@@ -436,15 +460,18 @@ impl App {
                 ui.spinner();
                 ui.label("Waiting for library scan…");
             }
-            if ui
-                .add_enabled(self.scan.is_none(), Button::new("Connect to remote"))
-                .clicked()
+            // Android is remote-only: it never follows another remote with a
+            // local library, so the follower connect flow is hidden there.
+            if !cfg!(target_os = "android")
+                && ui
+                    .add_enabled(self.scan.is_none(), Button::new("Connect to remote"))
+                    .clicked()
             {
                 self.remote.show_connect = true;
                 self.remote.start_scan(ctx);
             }
         });
-        if self.remote.show_connect {
+        if !cfg!(target_os = "android") && self.remote.show_connect {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Scan again").clicked() {

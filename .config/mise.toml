@@ -1,5 +1,56 @@
 #* Backend Priority Order: Core, Aqua, Github, Package Manager (cargo, npm, pipx)
 
+[env]
+ANDROID_BUILD_TOOLS = "36.0.0"
+ANDROID_COMPILE_SDK = "36"
+ANDROID_NDK_VERSION = "29.0.14206865"
+# Bump together with the vfox-android-sdk tool version below. ANDROID_COMPILE_SDK mirrors target_sdk_version in Cargo.toml.
+ANDROID_NDK_ROOT = "{{env.HOME}}/.local/share/mise/installs/vfox-mise-plugins-vfox-android-sdk/23.0/ndk/{{env.ANDROID_NDK_VERSION}}"
+
 [tools]
 #* Main
 "core:rust" = "1.100.1"
+"core:java" = "temurin-25.0.5.1+2.0.LTS"       # Used for Android builds
+"vfox:mise-plugins/vfox-android-sdk" = "23.0"  # Used for aquiring android sdk tools, which install the sdk using the mise postinstall script
+"cargo:cargo-apk" = "0.10.0"                   # Builds the sideloadable APK (NativeActivity)
+
+[hooks]
+postinstall = """
+#!/usr/bin/env bash
+#* Installs required Android SDK components. Uses various envs set earlier in this file
+set -e
+
+SDK_ROOT="${ANDROID_HOME:-$HOME/.local/share/mise/installs/vfox-mise-plugins-vfox-android-sdk/23.0}"
+if [ -d "$SDK_ROOT/platforms/android-${ANDROID_COMPILE_SDK}" ] \
+   && [ -d "$SDK_ROOT/ndk/${ANDROID_NDK_VERSION}" ] \
+   && [ -d "$SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}" ] \
+   && [ -d "$SDK_ROOT/platform-tools" ]; then
+  echo "--> Android SDK components already present, skipping."
+  exit 0
+fi
+
+echo "--> Installing Android SDK components inside mise tool directory..."
+yes | android sdk install \
+  "platforms;android-${ANDROID_COMPILE_SDK}" \
+  "ndk;${ANDROID_NDK_VERSION}" \
+  "build-tools;${ANDROID_BUILD_TOOLS}" \
+  "platform-tools"
+"""
+
+[tasks.android-apk]
+description = "Build the signed arm64 APK (NativeActivity, remote-only)"
+run = """
+[ -f "$PWD/android/snapview.keystore" ] && [ -f "$PWD/android/keystore-password.txt" ] || { echo "Missing android/snapview.keystore or android/keystore-password.txt — see README Android keygen steps."; exit 1; }
+rustup target list --installed | grep -qx aarch64-linux-android || rustup target add aarch64-linux-android
+CARGO_APK_RELEASE_KEYSTORE="$PWD/android/snapview.keystore" \
+CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$(cat "$PWD/android/keystore-password.txt")" \
+cargo apk build --lib --release
+"""
+
+[tasks.android-install]
+description = "Install the APK on a connected arm64 device/emulator (adb)"
+run = "adb install -r target/release/apk/snapview.apk"
+
+[tasks.android-check]
+description = "Type-check the Android target"
+run = "cargo check --target aarch64-linux-android"

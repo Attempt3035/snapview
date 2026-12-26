@@ -44,11 +44,13 @@ pub fn random_token() -> String {
     hex(&rand::random::<[u8; 32]>())
 }
 pub fn hostname_or(fallback: &str) -> String {
-    hostname::get()
+    // Android's gethostname commonly returns "localhost", which is useless
+    // as a pairing/display name.
+    let name = hostname::get()
         .map(|s| s.to_string_lossy().trim().to_owned())
         .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback.to_owned())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("localhost"));
+    name.unwrap_or_else(|| fallback.to_owned())
 }
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {

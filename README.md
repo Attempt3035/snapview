@@ -70,6 +70,38 @@ Notes:
 - Caches live in snapview's data directory (`remote/clients/<id>/…` on the remote, `client/…` for saved pairings on the follower). Token files are written owner-only.
 - On Linux there is no Serato tab: a Linux instance is best used as the remote. A Linux follower works too, minus Serato handoff/watcher features.
 
+## Android (remote-only APK)
+
+The Android build is a **remote screen only**: it has no local library and no Serato. Run it on a phone/tablet, choose Settings → Remote → **Use as remote**, and pair the computer that holds your music and Serato (it then drives selection/view settings exactly like the desktop remote). Package name is `com.example.snapview`; min SDK 26, arm64-v8a.
+
+Toolchain is managed by mise (`.config/mise.toml`): Temurin JDK, the Android SDK/NDK via the vfox android-sdk plugin (components install into the mise tool directory via the postinstall hook), and `cargo-apk`. One-time setup:
+
+```sh
+mise install
+rustup target add aarch64-linux-android
+```
+
+The signing key is **not in git** (`.gitignore` covers `*.keystore` and `android/keystore-password.txt`). Generate yours once and keep it safe — updates can only be installed with the same key:
+
+```sh
+mkdir -p android
+(umask 077; openssl rand -hex 24 > android/keystore-password.txt)
+mise exec -- keytool -genkeypair -v -keystore android/snapview.keystore -alias snapview \
+  -keyalg RSA -keysize 2048 -validity 10000 \
+  -storepass "$(cat android/keystore-password.txt)" -keypass "$(cat android/keystore-password.txt)" \
+  -dname "CN=Snapview, OU=Personal, O=Attempt3035, C=AU"
+chmod 600 android/keystore-password.txt android/snapview.keystore
+```
+
+Build and install:
+
+```sh
+mise run android-apk        # signed APK at target/release/apk/snapview.apk
+mise run android-install    # adb install -r (arm64 device/emulator must be connected)
+```
+
+Or sideload the APK copy to the device and open it (allow installs from unknown sources for your file manager). Notes: discovery uses the same UDP 47821 broadcast as desktop — if your Wi-Fi/client isolation blocks it, use manual `IP:47822` on the follower. The window is landscape and the screen is kept on while the app is visible; serving resumes automatically after relaunch once you've started it. NativeActivity text entry is basic: the pairing code is entered on the follower, and on-device text fields (search/genre filter) depend on the keyboard delivering key events — tap-based selection always works.
+
 ## Building on Linux
 
 Use the same commands as above. You need a Rust toolchain (via mise or rustup) plus the usual GUI libraries for X11/Wayland and Vulkan/GL (e.g. `libx11-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libvulkan-dev` on Debian/Ubuntu). Serato support is compiled only on macOS, so no Xcode tooling is required on Linux.
@@ -80,6 +112,7 @@ Use the same commands as above. You need a Rust toolchain (via mise or rustup) p
 mise exec -- cargo fmt --check
 mise exec -- cargo test
 mise exec -- cargo clippy --all-targets -- -D warnings
+mise exec -- cargo clippy --target aarch64-linux-android --all-targets -- -D warnings
 ```
 
-On macOS you can also cross-check the Linux build with `mise exec -- cargo check --target aarch64-unknown-linux-gnu` (add the target with `rustup target add aarch64-unknown-linux-gnu`).
+On macOS you can also cross-check the Linux build with `mise exec -- cargo check --target aarch64-unknown-linux-gnu` (add the target with `rustup target add aarch64-unknown-linux-gnu`), and the Android build with `mise run android-check` (or `cargo clippy --target aarch64-linux-android --all-targets -- -D warnings`).

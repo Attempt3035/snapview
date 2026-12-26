@@ -47,7 +47,40 @@ impl Default for Config {
         }
     }
 }
+#[cfg(target_os = "android")]
+static ANDROID_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Record the Android app-private data directory (from `AndroidApp`)
+/// before the UI starts, so config/caches persist in the right place.
+#[cfg(target_os = "android")]
+pub fn set_android_data_dir(path: Option<PathBuf>) {
+    match path {
+        Some(path) => {
+            let _ = ANDROID_DATA_DIR.set(path);
+        }
+        None => eprintln!(
+            "snapview: AndroidApp reported no internal/external data path; falling back to temp storage"
+        ),
+    }
+}
+
+/// App data root: Android internal storage when available, otherwise the
+/// platform project directories, otherwise a temp fallback.
+pub fn data_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(path) = ANDROID_DATA_DIR.get() {
+        return path.clone();
+    }
+    directories::ProjectDirs::from("", "", "snapview")
+        .map(|d| d.data_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("snapview-data"))
+}
+
 pub fn global() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(path) = ANDROID_DATA_DIR.get() {
+        return path.join("settings.toml");
+    }
     directories::ProjectDirs::from("", "", "snapview")
         .map(|d| d.config_dir().join("settings.toml"))
         .unwrap_or_else(|| std::env::temp_dir().join("snapview/settings.toml"))

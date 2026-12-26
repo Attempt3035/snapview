@@ -2697,6 +2697,7 @@ dependencies = [
 name = "snapview"
 version = "0.1.0"
 dependencies = [
+ "android-activity",
  "directories",
  "eframe",
  "egui-wgpu",

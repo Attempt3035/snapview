@@ -17,6 +17,7 @@ enum Job {
 }
 pub struct Art {
     pipeline: wgpu::RenderPipeline,
+    format: wgpu::TextureFormat,
     sampler: wgpu::Sampler,
     cache: lru::LruCache<TrackId, Option<wgpu::BindGroup>>,
     pending: HashSet<TrackId>,
@@ -53,12 +54,60 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 impl Art {
     pub fn new(state: &RenderState, ctx: &Context) -> Self {
+        let pipeline = Self::build_pipeline(state);
+        let format = state.target_format;
+        let sampler = state.device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let (tx, jobs) = mpsc::sync_channel::<Job>(64);
+        let jobs = Arc::new(Mutex::new(jobs));
+        let (results, rx) = mpsc::channel();
+        for _ in 0..2 {
+            let jobs = jobs.clone();
+            let results = results.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let Ok(job) = jobs.lock().unwrap().recv() else {
+                        break;
+                    };
+                    let (id, pixels) = match job {
+                        Job::File(id, path) => (id, crate::library::cover(&path)),
+                        Job::Jpeg(id, bytes) => (id, decode_jpeg(&bytes)),
+                    };
+                    if results.send((id, pixels)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
+        Self {
+            pipeline,
+            format,
+            sampler,
+            cache: lru::LruCache::new(
+                std::num::NonZeroUsize::new(if cfg!(target_os = "android") {
+                    128
+                } else {
+                    512
+                })
+                .unwrap(),
+            ),
+            pending: Default::default(),
+            tx,
+            rx,
+        }
+    }
+    fn build_pipeline(state: &RenderState) -> wgpu::RenderPipeline {
         let device = &state.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cover"),
             source: wgpu::ShaderSource::Wgsl(include_str!("cover.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Circular cover"),
             layout: None,
             vertex: wgpu::VertexState {
@@ -89,43 +138,7 @@ impl Art {
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let (tx, jobs) = mpsc::sync_channel::<Job>(64);
-        let jobs = Arc::new(Mutex::new(jobs));
-        let (results, rx) = mpsc::channel();
-        for _ in 0..2 {
-            let jobs = jobs.clone();
-            let results = results.clone();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                loop {
-                    let Ok(job) = jobs.lock().unwrap().recv() else {
-                        break;
-                    };
-                    let (id, pixels) = match job {
-                        Job::File(id, path) => (id, crate::library::cover(&path)),
-                        Job::Jpeg(id, bytes) => (id, decode_jpeg(&bytes)),
-                    };
-                    if results.send((id, pixels)).is_err() {
-                        break;
-                    }
-                    ctx.request_repaint();
-                }
-            });
-        }
-        Self {
-            pipeline,
-            sampler,
-            cache: lru::LruCache::new(512.try_into().unwrap()),
-            pending: Default::default(),
-            tx,
-            rx,
-        }
+        })
     }
     pub fn clear(&mut self) {
         self.cache.clear();
@@ -192,6 +205,13 @@ impl Art {
         rect: Rect,
         mut covers: Vec<(TrackId, Option<PathBuf>, Pos2, f32, f32, f32)>,
     ) {
+        // Surface format can change across suspend/resume (notably Android);
+        // the pipeline and cached textures are format-specific.
+        if state.target_format != self.format {
+            self.pipeline = Self::build_pipeline(state);
+            self.format = state.target_format;
+            self.cache.clear();
+        }
         while let Ok((id, data)) = self.rx.try_recv() {
             self.pending.remove(&id);
             let bind = data.map(|pixels| self.upload(state, &pixels));

@@ -290,6 +290,9 @@ impl RemoteController {
     }
 
     pub fn start_scan(&mut self, ctx: &Context) {
+        if cfg!(target_os = "android") {
+            return; // Android is remote-only; it never scans/follows.
+        }
         self.ensure_client(ctx);
         self.scanning = true;
         self.connect_error = None;
@@ -305,6 +308,9 @@ impl RemoteController {
         payload: Option<ClientPayload>,
         state: FollowerState,
     ) {
+        if cfg!(target_os = "android") {
+            return; // Android is remote-only; it never follows.
+        }
         self.ensure_client(ctx);
         self.mode = Mode::Connecting;
         self.connect_error = None;

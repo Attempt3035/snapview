@@ -72,10 +72,7 @@ impl Store {
         }
     }
     pub fn default_root() -> Self {
-        let dir = directories::ProjectDirs::from("", "", "snapview")
-            .map(|d| d.data_dir().to_path_buf())
-            .unwrap_or_else(|| std::env::temp_dir().join("snapview-data"));
-        Self::new(dir)
+        Self::new(crate::config::data_dir())
     }
     fn remote_dir(&self) -> PathBuf {
         self.root.join("remote")
