@@ -43,7 +43,7 @@ impl App {
             }
         });
         ui.separator();
-        let height = (ctx.screen_rect().height() - 330.).clamp(100., 430.);
+        let height = (ctx.content_rect().height() - 330.).clamp(100., 430.);
         match tab {
             Tab::Library => {
                 ui.strong("Music folder");
@@ -137,6 +137,24 @@ impl App {
                 );
             }
             Tab::Compatibility => {
+                ui.horizontal(|ui| {
+                    ui.label("Separate key steps");
+                    for steps in 0..=3 {
+                        let text = if steps == 0 {
+                            "Same key only".into()
+                        } else {
+                            format!("±{steps}")
+                        };
+                        if ui
+                            .selectable_value(&mut self.cfg.separate_steps, steps, text)
+                            .changed()
+                        {
+                            self.dirty = true;
+                            self.save_config();
+                        }
+                    }
+                });
+                ui.colored_label(MUTED, "More distant keys share the top and bottom bands.");
                 if ui
                     .checkbox(&mut self.cfg.fold, "Include half-time and double-time BPM")
                     .changed()
@@ -147,7 +165,7 @@ impl App {
                 ui.separator();
                 ui.add_enabled_ui(
                     self.cfg.folder.is_some() && self.weight_error.is_none(),
-                    |ui| self.genre_settings(ui, height),
+                    |ui| self.genre_settings(ui, height - 54.),
                 );
             }
             Tab::About => {
@@ -157,7 +175,7 @@ impl App {
                     "Scroll or drag the background to navigate. Space recenters the active track.",
                 );
                 ui.label("⌘F  Search      ⌘R  Rescan      ⌘,  Settings      Esc  Dismiss");
-                ui.label("Clockwise keys favor the upper half. Dotted rings indicate no weighted genres.");
+                ui.label("Clockwise steps go up. Dotted rings indicate no weighted genres.");
                 ui.separator();
                 ui.label(config::global().display().to_string());
                 ui.label("Genre preferences are stored in .snapview.toml in the music folder.");
@@ -227,6 +245,7 @@ impl App {
         }
         ScrollArea::vertical()
             .id_salt("genres")
+            .min_scrolled_height(height)
             .max_height(height)
             .show_rows(ui, 30., rows.len(), |ui, range| {
                 for &(name, count) in &rows[range] {

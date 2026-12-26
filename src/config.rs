@@ -29,6 +29,7 @@ pub struct Config {
     pub art: bool,
     pub notation: Notation,
     pub fold: bool,
+    pub separate_steps: u8,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -38,6 +39,7 @@ impl Default for Config {
             art: true,
             notation: Notation::Camelot,
             fold: false,
+            separate_steps: 3,
         }
     }
 }
@@ -83,6 +85,19 @@ pub fn save(path: &Path, value: &impl Serialize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn step_preference() {
+        let mut cfg: Config = toml::from_str("fold = true").unwrap();
+        assert!(cfg.fold);
+        assert_eq!(cfg.separate_steps, 3);
+        cfg.separate_steps = 1;
+        assert_eq!(
+            toml::from_str::<Config>(&toml::to_string(&cfg).unwrap())
+                .unwrap()
+                .separate_steps,
+            1
+        );
+    }
     #[test]
     fn folder_round_trip() {
         let root = std::env::temp_dir().join(format!("snapview-{}", rand::random::<u64>()));

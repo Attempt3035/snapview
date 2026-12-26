@@ -82,7 +82,7 @@ impl App {
             ctx.set_fonts(fonts);
         }
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let mut style = (*ctx.style()).clone();
+        let mut style = (*ctx.global_style()).clone();
         style.visuals = Visuals::dark();
         style.visuals.panel_fill = PANEL;
         style.visuals.window_fill = PANEL;
@@ -102,7 +102,7 @@ impl App {
         style
             .text_styles
             .insert(TextStyle::Button, FontId::proportional(14.));
-        ctx.set_style(style);
+        ctx.set_global_style(style);
         let cfg = config::load::<Config>(&config::global());
         let mut app = Self {
             restore: None,
@@ -227,15 +227,15 @@ impl App {
             self.activate(idx);
         }
     }
-    fn header(&mut self, ctx: &Context) {
-        TopBottomPanel::top("header")
-            .exact_height(58.)
+    fn header(&mut self, root: &mut Ui) {
+        Panel::top("header")
+            .exact_size(58.)
             .frame(
                 Frame::new()
                     .fill(PANEL)
                     .inner_margin(Margin::symmetric(18, 0)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 ui.horizontal_centered(|ui| {
                     let (rect, _) = ui.allocate_exact_size(vec2(25., 26.), Sense::hover());
                     for (i, h) in [8., 17., 25., 13., 7.].into_iter().enumerate() {
@@ -284,7 +284,7 @@ impl App {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("⚙  Settings").clicked() {
+                        if ui.button("Settings").clicked() {
                             self.settings = Some(settings::Tab::Library);
                             self.search.open = false;
                         }
@@ -302,15 +302,15 @@ impl App {
                 });
             });
     }
-    fn footer(&mut self, ctx: &Context) {
-        TopBottomPanel::bottom("footer")
-            .exact_height(68.)
+    fn footer(&mut self, root: &mut Ui) {
+        Panel::bottom("footer")
+            .exact_size(68.)
             .frame(
                 Frame::new()
                     .fill(PANEL)
                     .inner_margin(Margin::symmetric(20, 0)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 ui.horizontal_centered(|ui| {
                     let width = if self.selected.is_none() {
                         ui.available_width() - 130.
@@ -333,8 +333,8 @@ impl App {
                                 _ => "Genre N/A".to_owned(),
                             };
                             format!(
-                                "   {delta:+.1}   ·   Tier {}   ·   {genre}",
-                                1 + t.key.distance(self.lib.tracks[self.active].key)
+                                "   {delta:+.1}   ·   Steps {:+}   ·   {genre}",
+                                graph::steps(t.key, self.lib.tracks[self.active].key)
                             )
                         };
                         ui.allocate_ui_with_layout(
@@ -465,7 +465,8 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.flush();
     }
-    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         if let Some(rx) = &self.scan {
             match rx.try_recv() {
                 Ok(lib) => {
@@ -493,9 +494,9 @@ impl eframe::App for App {
             }
         }
         self.shortcuts(ctx);
-        self.header(ctx);
+        self.header(root);
         if let Some(msg) = self.error.clone().or(self.weight_error.clone()) {
-            TopBottomPanel::top("warning").show(ctx, |ui| {
+            Panel::top("warning").show(root, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(WARNING, msg);
                     if self.error.is_some() && ui.small_button("Dismiss").clicked() {
@@ -505,11 +506,11 @@ impl eframe::App for App {
             });
         }
         if !self.lib.tracks.is_empty() {
-            self.footer(ctx);
+            self.footer(root);
         }
         CentralPanel::default()
             .frame(Frame::new().fill(BG))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 if self.lib.tracks.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.4);

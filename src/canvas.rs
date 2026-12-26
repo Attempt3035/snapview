@@ -24,10 +24,10 @@ impl App {
     pub fn canvas(&mut self, ui: &mut Ui, state: &RenderState) {
         let rect = ui.max_rect();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
-        let p = ui.painter_at(rect);
-        let (w, h, r, font) = self.cfg.size.dims();
-        let height = (rect.height() - 52.).max(h);
-        let center = rect.center() + vec2(0., 18. - font - 4.);
+        let field = Rect::from_min_max(rect.min + vec2(48., 38.), rect.max);
+        let p = ui.painter_at(Rect::from_min_max(pos2(field.left(), rect.top()), rect.max));
+        let height = field.height();
+        let center = pos2(rect.center().x, field.center().y);
         let g = &mut self.graph;
         if self.dirty || g.height != height {
             g.rebuild(
@@ -61,14 +61,14 @@ impl App {
         let origin = center - vec2(g.camera, 0.);
         let ruler = rect.top() + 20.;
         let line = Color32::from_rgb(42, 46, 53);
-        let active_x = g.nodes[self.active].target.x;
+        let active_bin = self.lib.tracks[self.active].bpm.round() as i32;
         for col in &g.columns {
             let left = origin.x + col.left;
             let right = origin.x + col.right;
             if right < rect.left() || left > rect.right() + 48. {
                 continue;
             }
-            let current = (col.left..col.right).contains(&active_x);
+            let current = col.bpm == active_bin;
             if current {
                 p.rect_filled(
                     Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom())),
@@ -103,23 +103,74 @@ impl App {
             );
         }
         p.hline(rect.x_range(), ruler + 17., Stroke::new(1_f32, line));
+        let rail = ui.painter_at(rect);
+        rail.rect_filled(
+            Rect::from_min_max(rect.min, pos2(field.left(), rect.bottom())),
+            0.,
+            PANEL,
+        );
+        rail.text(
+            pos2(rect.left() + 24., ruler),
+            Align2::CENTER_CENTER,
+            "STEP",
+            FontId::monospace(11.),
+            MUTED,
+        );
+        for (j, b) in g.bands.iter().enumerate() {
+            let y = center.y + b.y;
+            let text = if b.step == 0 {
+                "0".to_owned()
+            } else if j == 0 || j + 1 == g.bands.len() {
+                format!("{:+}…", b.step)
+            } else {
+                format!("{:+}", b.step)
+            };
+            rail.text(
+                pos2(rect.left() + 24., y),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::monospace(13.),
+                if b.step == 0 { ACCENT } else { MUTED },
+            );
+            rail.hline(
+                rect.x_range(),
+                y - b.height / 2.,
+                Stroke::new(
+                    1_f32,
+                    if matches!(b.step, 0 | -1) {
+                        Color32::from_rgb(48, 68, 89)
+                    } else {
+                        line
+                    },
+                ),
+            );
+        }
+        let p = ui.painter_at(field);
         let mut covers = Vec::new();
         let mut hovered = None;
         let time = ui.input(|i| i.time) as f32;
         for (i, n) in g.nodes.iter().enumerate() {
-            let at = origin + n.pos;
-            if at.x + w / 2. < rect.left() || at.x - w / 2. > rect.right() {
+            let band = &g.bands[n.band];
+            let (w, r, font) = (band.width, n.radius, band.font);
+            let labels = band.lines as f32 * (font + 1.);
+            let at = origin + n.pos - vec2(0., n.label_offset);
+            if at.x + w / 2. < field.left() || at.x - w / 2. > field.right() || n.opacity < 0.01 {
                 continue;
             }
+            let mut p = p.clone();
+            p.set_opacity(n.opacity);
             let t = &self.lib.tracks[i];
-            let hover = response.hover_pos().is_some_and(|mouse| {
-                mouse.distance(at) < r + 5.
-                    || Rect::from_center_size(
-                        at + vec2(0., r + font + 5.),
-                        vec2(w - 16., font * 2. + 5.),
-                    )
-                    .contains(mouse)
-            });
+            let hover = n.opacity > 0.5
+                && response.hover_pos().is_some_and(|mouse| {
+                    field.contains(mouse)
+                        && (mouse.distance(at) < r + 5.
+                            || band.lines > 0
+                                && Rect::from_center_size(
+                                    at + vec2(0., r + labels / 2. + 5.),
+                                    vec2(w - 6., labels + 5.),
+                                )
+                                .contains(mouse))
+                });
             if hover {
                 hovered = Some(i);
             }
@@ -129,16 +180,19 @@ impl App {
                 covers.push((
                     &t.path,
                     at,
+                    r - (r * 0.13).clamp(1.5, 3.),
                     if i == self.active {
                         1.
                     } else {
                         0.15 + 0.85 * n.sim
                     },
+                    n.opacity,
                 ));
             }
             if n.missing {
-                for j in 0..32 {
-                    let a = j as f32 * std::f32::consts::TAU / 32.;
+                let dots = (r as usize).max(12);
+                for j in 0..dots {
+                    let a = j as f32 * std::f32::consts::TAU / dots as f32;
                     p.circle_filled(at + Vec2::angled(a) * (r + 3.), 1., MUTED);
                 }
             }
@@ -146,7 +200,7 @@ impl App {
                 let pulse = 0.5 + 0.5 * (time * 3.).sin();
                 p.circle_stroke(
                     at,
-                    r + 6. + pulse * 2.,
+                    r + 4. + pulse * 2.,
                     Stroke::new(3_f32, ACCENT.gamma_multiply(0.75 + 0.25 * pulse)),
                 );
                 ui.ctx().request_repaint_after(Duration::from_millis(32));
@@ -165,16 +219,20 @@ impl App {
                     ),
                 );
             }
-            let y = r + 9.;
-            label(&p, at + vec2(0., y), &t.title, font, TEXT, w - 16.);
-            label(
-                &p,
-                at + vec2(0., y + font + 2.),
-                &t.artist,
-                font - 2.,
-                MUTED,
-                w - 16.,
-            );
+            let y = r + 7.;
+            if band.lines >= 1 {
+                label(&p, at + vec2(0., y), &t.title, font, TEXT, w - 8.);
+            }
+            if band.lines >= 2 {
+                label(
+                    &p,
+                    at + vec2(0., y + font + 2.),
+                    &t.artist,
+                    font - 2.,
+                    MUTED,
+                    w - 8.,
+                );
+            }
             if n.factor != 1. {
                 p.text(
                     at + vec2(r + 5., -r + 2.),
@@ -186,7 +244,7 @@ impl App {
             }
         }
         if self.cfg.art {
-            self.art.draw(state, &p, rect, r - 3., covers);
+            self.art.draw(state, &p, field, covers);
         }
         if response.double_clicked()
             && let Some(i) = hovered
@@ -209,6 +267,10 @@ impl App {
                         ACCENT,
                         format!("{} BPM   ·   {}", t.bpm, t.key.label(self.cfg.notation)),
                     );
+                    ui.label(format!(
+                        "Key steps: {:+}",
+                        graph::steps(t.key, self.lib.tracks[self.active].key)
+                    ));
                     if n.factor != 1. {
                         ui.label(format!("Displayed at {} BPM", t.bpm * n.factor));
                     }

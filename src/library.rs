@@ -45,7 +45,11 @@ fn mp4_tempo(path: &Path) -> Option<String> {
 fn track(path: &Path) -> Result<Track, String> {
     use id3::TagLike;
     match lofty_track(path) {
-        Err(e) if e.contains("Invalid LIST chunk size") => {
+        Err(e)
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) =>
+        {
             let tag = id3::Tag::read_from_path(path).map_err(|_| e)?;
             let text = |name| {
                 tag.get(name)
@@ -82,7 +86,7 @@ fn lofty_track(path: &Path) -> Result<Track, String> {
     let field = |keys: &[ItemKey]| {
         tags.iter().find_map(|tag| {
             keys.iter().find_map(|k| {
-                tag.get_strings(k)
+                tag.get_strings(*k)
                     .map(str::trim)
                     .find(|s| !s.is_empty())
                     .map(String::from)
@@ -92,7 +96,7 @@ fn lofty_track(path: &Path) -> Result<Track, String> {
     let genres = file
         .tags()
         .iter()
-        .flat_map(|t| t.get_strings(&ItemKey::Genre))
+        .flat_map(|t| t.get_strings(ItemKey::Genre))
         .flat_map(music::genres)
         .collect();
     make(
@@ -100,11 +104,14 @@ fn lofty_track(path: &Path) -> Result<Track, String> {
         field(&[ItemKey::TrackTitle]),
         field(&[ItemKey::TrackArtist]),
         field(&[ItemKey::Bpm, ItemKey::IntegerBpm]).or_else(|| mp4_tempo(path)),
-        field(&[
-            ItemKey::InitialKey,
-            ItemKey::Unknown("INITIAL_KEY".into()),
-            ItemKey::Unknown("Initial Key".into()),
-        ]),
+        field(&[ItemKey::InitialKey]).or_else(|| {
+            let tag = file.tag(lofty::tag::TagType::VorbisComments)?;
+            let comments = lofty::ogg::tag::VorbisComments::from(tag.clone());
+            comments
+                .get("INITIAL_KEY")
+                .or_else(|| comments.get("Initial Key"))
+                .map(String::from)
+        }),
         genres,
     )
 }

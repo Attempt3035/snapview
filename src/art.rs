@@ -52,11 +52,11 @@ impl Art {
                 module: &shader,
                 entry_point: Some("vertex"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 20,
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 24,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32],
-                }],
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x2],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -74,7 +74,7 @@ impl Art {
             },
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -153,8 +153,7 @@ impl Art {
         state: &RenderState,
         painter: &Painter,
         rect: Rect,
-        radius: f32,
-        mut covers: Vec<(&PathBuf, Pos2, f32)>,
+        mut covers: Vec<(&PathBuf, Pos2, f32, f32, f32)>,
     ) {
         while let Ok((path, data)) = self.rx.try_recv() {
             self.pending.remove(&path);
@@ -167,12 +166,12 @@ impl Art {
         });
         let mut bindings = Vec::new();
         let mut bytes = Vec::new();
-        for (path, p, sat) in covers {
+        for (path, p, radius, sat, opacity) in covers {
             if let Some(entry) = self.cache.get(path) {
                 if let Some(b) = entry {
                     let xy = (p - rect.center()) * 2. / rect.size();
                     let r = Vec2::splat(radius) * 2. / rect.size();
-                    for v in [xy.x, xy.y, r.x, r.y, sat] {
+                    for v in [xy.x, xy.y, r.x, r.y, sat, opacity] {
                         bytes.extend_from_slice(&v.to_ne_bytes());
                     }
                     bindings.push(b.clone());
