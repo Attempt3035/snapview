@@ -10,12 +10,18 @@ fn key_color(key: music::Key) -> Color32 {
     )
     .into()
 }
-fn label(p: &Painter, at: Pos2, text: &str, size: f32, color: Color32, width: f32) {
+fn label(p: &Painter, at: Pos2, text: &str, size: f32, color: Color32, width: f32, played: bool) {
     let mut job = text::LayoutJob::simple_singleline(
         text.replace(['\r', '\n'], " "),
         FontId::proportional(size),
         color,
     );
+    if played {
+        for section in &mut job.sections {
+            section.format.italics = true;
+            section.format.color = Color32::from_gray(color.g());
+        }
+    }
     job.wrap = text::TextWrapping::truncate_at_width(width);
     let galley = p.layout_job(job);
     p.galley(at - vec2(galley.size().x / 2., 0.), galley, color);
@@ -61,7 +67,10 @@ impl App {
         let origin = center - vec2(g.camera, 0.);
         let ruler = rect.top() + 20.;
         let line = Color32::from_rgb(42, 46, 53);
-        let active_bin = self.lib.tracks[self.active].bpm.round() as i32;
+        let active_node = &g.nodes[self.active];
+        let active_track = &self.lib.tracks[active_node.track];
+        let active_key = active_track.key;
+        let active_bin = (active_track.bpm * active_node.factor).round() as i32;
         for col in &g.columns {
             let left = origin.x + col.left;
             let right = origin.x + col.right;
@@ -159,7 +168,8 @@ impl App {
             }
             let mut p = p.clone();
             p.set_opacity(n.opacity);
-            let t = &self.lib.tracks[i];
+            let t = &self.lib.tracks[n.track];
+            let played = self.played.contains(&t.path);
             let hover = n.opacity > 0.5
                 && response.hover_pos().is_some_and(|mouse| {
                     field.contains(mouse)
@@ -174,14 +184,20 @@ impl App {
             if hover {
                 hovered = Some(i);
             }
-            let color = key_color(t.key);
+            let color = if played {
+                Color32::from_gray(145)
+            } else {
+                key_color(t.key)
+            };
             p.circle_filled(at, r, color);
             if self.cfg.art {
                 covers.push((
                     &t.path,
                     at,
                     r - (r * 0.13).clamp(1.5, 3.),
-                    if i == self.active {
+                    if played {
+                        0.
+                    } else if n.track == active_node.track {
                         1.
                     } else {
                         0.15 + 0.85 * n.sim
@@ -193,7 +209,11 @@ impl App {
                 let dots = (r as usize).max(12);
                 for j in 0..dots {
                     let a = j as f32 * std::f32::consts::TAU / dots as f32;
-                    p.circle_filled(at + Vec2::angled(a) * (r + 3.), 1., MUTED);
+                    p.circle_filled(
+                        at + Vec2::angled(a) * (r + 3.),
+                        1.,
+                        if played { Color32::GRAY } else { MUTED },
+                    );
                 }
             }
             if i == self.active {
@@ -215,13 +235,13 @@ impl App {
                         } else {
                             1.
                         },
-                        TEXT,
+                        if played { Color32::WHITE } else { TEXT },
                     ),
                 );
             }
             let y = r + 7.;
             if band.lines >= 1 {
-                label(&p, at + vec2(0., y), &t.title, font, TEXT, w - 8.);
+                label(&p, at + vec2(0., y), &t.title, font, TEXT, w - 8., played);
             }
             if band.lines >= 2 {
                 label(
@@ -231,15 +251,18 @@ impl App {
                     font - 2.,
                     MUTED,
                     w - 8.,
+                    played,
                 );
             }
             if n.factor != 1. {
-                p.text(
-                    at + vec2(r + 5., -r + 2.),
-                    Align2::CENTER_CENTER,
+                label(
+                    &p,
+                    at + vec2(r + 2., -r - 4.),
                     if n.factor > 1. { "×2" } else { "÷2" },
-                    FontId::proportional(11.),
-                    ACCENT,
+                    11.,
+                    if played { Color32::LIGHT_GRAY } else { ACCENT },
+                    22.,
+                    played,
                 );
             }
         }
@@ -255,22 +278,25 @@ impl App {
             self.selected = hovered;
         }
         if let Some(i) = hovered {
-            let t = &self.lib.tracks[i];
             let n = &self.graph.nodes[i];
+            let t = &self.lib.tracks[n.track];
             response
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_ui_at_pointer(|ui| {
                     ui.set_max_width(400.);
-                    ui.strong(&t.title);
-                    ui.label(&t.artist);
+                    if self.played.contains(&t.path) {
+                        ui.label(RichText::new(&t.title).italics().strong());
+                        ui.label(RichText::new(&t.artist).italics());
+                        ui.label("Played");
+                    } else {
+                        ui.strong(&t.title);
+                        ui.label(&t.artist);
+                    }
                     ui.colored_label(
                         ACCENT,
                         format!("{} BPM   ·   {}", t.bpm, t.key.label(self.cfg.notation)),
                     );
-                    ui.label(format!(
-                        "Key steps: {:+}",
-                        graph::steps(t.key, self.lib.tracks[self.active].key)
-                    ));
+                    ui.label(format!("Key steps: {:+}", graph::steps(t.key, active_key)));
                     if n.factor != 1. {
                         ui.label(format!("Displayed at {} BPM", t.bpm * n.factor));
                     }

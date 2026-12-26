@@ -27,6 +27,7 @@ fn wrap(key: Key, old: Key, new: Key) -> f32 {
 
 #[derive(Default, Clone)]
 pub struct Node {
+    pub track: usize,
     pub pos: Vec2,
     pub target: Vec2,
     pub sim: f32,
@@ -44,6 +45,7 @@ pub struct Node {
 }
 
 pub struct Band {
+    pub rows: usize,
     pub step: i8,
     pub y: f32,
     pub height: f32,
@@ -62,18 +64,22 @@ fn bands(cfg: &Config, height: f32) -> Vec<Band> {
     let outer = cfg.separate_steps.min(3) as i8 + 1;
     let (width, _, radius, font) = cfg.size.dims();
     let scale = |step: i8| 1. - 0.55 * step.abs() as f32 / outer as f32;
-    let unit = height / (-outer..=outer).map(scale).sum::<f32>();
+    let rows = |step: i8| if step.abs() == outer { 2 } else { 1 };
+    let unit = height
+        / (-outer..=outer)
+            .map(|step| scale(step) * rows(step) as f32)
+            .sum::<f32>();
     let mut edge = -height / 2.;
     (-outer..=outer)
         .rev()
         .map(|step| {
             let s = scale(step);
-            let h = unit * s;
+            let h = unit * s * rows(step) as f32;
             let y = edge + h / 2.;
             edge += h;
-            let radius = radius.min(unit * 0.27) * s;
+            let radius = radius.min(unit * 0.25) * s;
             let font = (font * s.sqrt()).max(10.);
-            let spare = h - 2. * radius;
+            let spare = unit * s - 2. * radius;
             let lines = if spare >= 2. * font + 20. {
                 2
             } else if spare >= font + 16. {
@@ -87,6 +93,7 @@ fn bands(cfg: &Config, height: f32) -> Vec<Band> {
                 (width * s.sqrt()).max(68.)
             };
             Band {
+                rows: rows(step),
                 step,
                 height: h,
                 y: if step == 0 { 0. } else { y },
@@ -119,21 +126,29 @@ pub struct Graph {
     progress: f32,
     camera_motion: Option<(f32, f32)>,
 }
-fn factor(bpm: f32, active: f32, fold: bool) -> f32 {
-    if !fold {
-        return 1.;
+fn appearances(tracks: &[Track], fold: bool) -> Vec<(usize, f32)> {
+    // Native nodes come first so library/search indices stay stable.
+    let mut result: Vec<_> = (0..tracks.len()).map(|i| (i, 1.)).collect();
+    if fold {
+        let bins: std::collections::HashSet<_> =
+            tracks.iter().map(|t| t.bpm.round() as i32).collect();
+        for (i, t) in tracks.iter().enumerate() {
+            let native = t.bpm.round() as i32;
+            for factor in [0.5, 2.] {
+                let group = (t.bpm * factor).round() as i32;
+                if group != native && bins.contains(&group) {
+                    result.push((i, factor));
+                }
+            }
+        }
     }
-    [1., 0.5, 2.]
-        .into_iter()
-        .min_by(|a, b| {
-            (bpm * a - active)
-                .abs()
-                .total_cmp(&(bpm * b - active).abs())
-        })
-        .unwrap()
+    result
 }
 
 impl Graph {
+    pub fn track_index(&self, node: usize) -> usize {
+        self.nodes.get(node).map_or(node, |n| n.track)
+    }
     pub fn rebuild(
         &mut self,
         tracks: &[Track],
@@ -142,20 +157,29 @@ impl Graph {
         w: &Weights,
         height: f32,
     ) {
-        let a = &tracks[active];
-        let fresh = self.nodes.len() != tracks.len() || self.height != height;
+        let copies = appearances(tracks, cfg.fold);
+        let count = copies.len();
+        let a = &tracks[copies[active].0];
+        let fresh = self.nodes.len() != count || self.height != height;
         self.height = height;
         self.bands = bands(cfg, height);
         let outer = (self.bands.len() / 2) as i8;
         let old_key = self.key.replace(a.key).unwrap_or(a.key);
         let old = std::mem::take(&mut self.columns);
-        self.nodes.resize(tracks.len(), Node::default());
+        self.nodes.resize(count, Node::default());
         let mut groups = BTreeMap::new();
-        for (i, t) in tracks.iter().enumerate() {
+        for (i, (track, factor)) in copies.into_iter().enumerate() {
+            let t = &tracks[track];
+            let (sim, missing) = if i == track {
+                (w.similarity(&t.genres, &a.genres), !w.usable(&t.genres))
+            } else {
+                (self.nodes[track].sim, self.nodes[track].missing)
+            };
             let n = &mut self.nodes[i];
-            n.factor = factor(t.bpm, a.bpm, cfg.fold);
-            n.sim = w.similarity(&t.genres, &a.genres);
-            n.missing = !w.usable(&t.genres);
+            n.track = track;
+            n.factor = factor;
+            n.sim = sim;
+            n.missing = missing;
             n.start = n.pos;
             n.start_radius = n.radius;
             n.start_offset = n.label_offset;
@@ -170,7 +194,7 @@ impl Graph {
         }
         let mut left = 0.;
         let mut prev = None;
-        let active_bin = a.bpm.round() as i32;
+        let active_bin = (a.bpm * self.nodes[active].factor).round() as i32;
         for (bpm, rows) in groups {
             let gap = prev.map_or(0, |p: i32| bpm - p - 1);
             if gap > 0 {
@@ -185,7 +209,7 @@ impl Graph {
             let width = rows
                 .iter()
                 .zip(&self.bands)
-                .map(|(row, b)| slots(row) as f32 * b.width)
+                .map(|(row, b)| slots(row).div_ceil(b.rows) as f32 * b.width)
                 .fold(76., f32::max);
             let right = left + width + 16.;
             let mid = (left + right) / 2.;
@@ -208,7 +232,7 @@ impl Graph {
                     continue;
                 }
                 let pinned = row.contains(&active);
-                let count = slots(&row);
+                let count = slots(&row).div_ceil(b.rows);
                 let side = (active_bin - bpm).signum() as f32;
                 // Preserve left-to-right order when groups merge and split.
                 // On first load, give compatible genres the nearer positions.
@@ -225,8 +249,10 @@ impl Graph {
                     row.insert(count / 2, active);
                 }
                 let slack = (width - count as f32 * b.width).max(0.);
-                let mut last = 0_f32;
-                for (j, i) in row.into_iter().enumerate() {
+                let mut last = [0_f32; 2];
+                for (index, i) in row.into_iter().enumerate() {
+                    let j = index / b.rows;
+                    let lane = index % b.rows;
                     let n = &mut self.nodes[i];
                     let rank = (j + 1) as f32 / (count + 1) as f32;
                     let near = if side == 0. { 0.5 } else { (1. + side) / 2. };
@@ -240,18 +266,19 @@ impl Graph {
                     } else {
                         1. - near
                     };
-                    let mut offset = lerp(rank..=ideal, pull.abs()).max(last);
+                    let mut offset = lerp(rank..=ideal, pull.abs()).max(last[lane]);
                     if pinned && j < count / 2 {
                         offset = offset.min(0.5);
                     }
                     if i == active {
                         offset = 0.5;
                     }
-                    last = offset;
+                    last[lane] = offset;
                     let x = mid
                         + (j as f32 - (count - 1) as f32 / 2.) * b.width
                         + (offset - 0.5) * slack;
-                    n.target = vec2(x, b.y);
+                    let y = b.y + ((lane as f32 + 0.5) / b.rows as f32 - 0.5) * b.height;
+                    n.target = vec2(x, y);
                     if fresh {
                         n.pos = n.target;
                         n.radius = b.radius;
@@ -341,11 +368,48 @@ mod tests {
 
     #[test]
     fn tempo() {
-        assert_eq!(factor(170., 85., true), 0.5);
-        assert_eq!(factor(85., 170., true), 2.);
-        assert_eq!(factor(85., 170., false), 1.);
+        let tracks = [track(Key(0, false), 70.), track(Key(4, true), 140.)];
+        let mut g = Graph::default();
+        let mut cfg = Config {
+            fold: true,
+            ..Default::default()
+        };
+        for active in 0..4 {
+            g.rebuild(&tracks, active, &cfg, &Weights::default(), 720.);
+            assert_eq!(g.nodes.len(), 4);
+            assert_eq!(g.columns.len(), 2);
+            for (i, factor) in [1., 1., 2., 0.5].into_iter().enumerate() {
+                assert_eq!(g.nodes[i].factor, factor);
+                assert_eq!(g.nodes[i].track, i % 2);
+            }
+            assert_eq!(g.focus, g.nodes[active].target.x);
+            assert_eq!(g.nodes[active].target.y, 0.);
+        }
+        cfg.fold = false;
+        g.rebuild(&tracks, 0, &cfg, &Weights::default(), 720.);
+        assert_eq!(g.nodes.len(), 2);
+        assert!(g.nodes.iter().all(|n| n.factor == 1.));
     }
 
+    #[test]
+    fn copies_require_native_columns() {
+        let tracks = [60., 120., 240., 127., 140.2, 70.].map(|bpm| track(Key(0, false), bpm));
+        let copies = appearances(&tracks, true);
+        assert_eq!(
+            &copies[tracks.len()..],
+            &[(0, 2.), (1, 0.5), (1, 2.), (2, 0.5), (4, 0.5), (5, 2.)]
+        );
+        let mut g = Graph::default();
+        let cfg = Config {
+            fold: true,
+            ..Default::default()
+        };
+        g.rebuild(&tracks, 8, &cfg, &Weights::default(), 720.);
+        assert_eq!(g.track_index(8), 1);
+        assert_eq!(g.columns.len(), tracks.len());
+        let col = g.columns.iter().find(|c| c.bpm == 240).unwrap();
+        assert_eq!(g.camera, (col.left + col.right) / 2.);
+    }
     #[test]
     fn signed_steps() {
         let a = Key(11, false);
@@ -369,6 +433,17 @@ mod tests {
         assert_eq!(g.bands.len(), 9);
         assert_eq!(g.nodes[7].band, g.nodes[8].band);
         assert_eq!(g.nodes[9].band, g.nodes[10].band);
+        for band in [0, 8] {
+            let mut ys: Vec<_> = g
+                .nodes
+                .iter()
+                .filter(|n| n.band == band)
+                .map(|n| n.pos.y)
+                .collect();
+            ys.sort_by(f32::total_cmp);
+            ys.dedup();
+            assert_eq!(ys.len(), 2);
+        }
         for pair in g.bands[..=4].windows(2) {
             assert!(pair[0].radius < pair[1].radius);
         }
@@ -403,16 +478,18 @@ mod tests {
                         assert_eq!(g.nodes[active].pos, vec2(g.camera, 0.));
                         for (i, n) in g.nodes.iter().enumerate() {
                             let band = &g.bands[n.band];
-                            assert_eq!(n.pos.y, band.y);
+                            assert!(
+                                (n.pos.y - band.y).abs() + n.radius <= band.height / 2. + 0.001
+                            );
                             assert!(n.pos.y.abs() + n.radius <= height / 2.);
                             let col = g
                                 .columns
                                 .iter()
                                 .find(|c| c.left <= n.pos.x && n.pos.x < c.right)
                                 .unwrap();
-                            assert_eq!(col.bpm, (tracks[i].bpm * n.factor).round() as i32);
+                            assert_eq!(col.bpm, (tracks[n.track].bpm * n.factor).round() as i32);
                             for other in &g.nodes[..i] {
-                                if other.band == n.band {
+                                if other.pos.y == n.pos.y {
                                     assert!((other.pos.x - n.pos.x).abs() >= band.width - 0.01);
                                 }
                             }
@@ -439,7 +516,8 @@ mod tests {
             for frame in 1..=20 {
                 g.advance(0.023);
                 let n = &g.nodes[6];
-                assert!(n.pos.y.abs() > 300.);
+                let outer = &g.bands[0];
+                assert!(n.pos.y.abs() >= outer.y.abs() - outer.height / 2.);
                 if frame == 10 {
                     assert!(n.opacity < 0.001);
                     assert!(g.nodes[1].pos.y.abs() < 0.01);

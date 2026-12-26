@@ -53,6 +53,7 @@ struct App {
     art: art::Art,
     scan: Option<mpsc::Receiver<Library>>,
     active: usize,
+    played: std::collections::HashSet<PathBuf>,
     selected: Option<usize>,
     dirty: bool,
     restore: Option<PathBuf>,
@@ -115,6 +116,7 @@ impl App {
             art: art::Art::new(cc.wgpu_render_state.as_ref().unwrap(), ctx),
             scan: None,
             active: 0,
+            played: Default::default(),
             selected: None,
             dirty: true,
             settings: None,
@@ -160,7 +162,14 @@ impl App {
         }
         self.flush();
         let root = root.canonicalize().unwrap_or(root);
-        self.restore = self.lib.tracks.get(self.active).map(|t| t.path.clone());
+        self.restore = self
+            .lib
+            .tracks
+            .get(self.graph.track_index(self.active))
+            .map(|t| t.path.clone());
+        if self.cfg.folder.as_ref() != Some(&root) {
+            self.played.clear();
+        }
         self.cfg.folder = Some(root.clone());
         self.save_config();
         let weights = config::weights(&root);
@@ -181,6 +190,12 @@ impl App {
         });
     }
     fn activate(&mut self, i: usize) {
+        let old = &self.lib.tracks[self.graph.track_index(self.active)].path;
+        let new = &self.lib.tracks[self.graph.track_index(i)].path;
+        if old != new {
+            self.played.insert(old.clone());
+            self.played.remove(new);
+        }
         self.active = i;
         self.selected = None;
         self.dirty = true;
@@ -319,13 +334,24 @@ impl App {
                     };
                     for (i, active) in [(Some(self.active), true), (self.selected, false)] {
                         let Some(i) = i else { continue };
-                        let t = &self.lib.tracks[i];
+                        let t = &self.lib.tracks[self.graph.track_index(i)];
+                        let current = &self.lib.tracks[self.graph.track_index(self.active)];
                         let node = self.graph.nodes.get(i);
+                        let factor = node.map_or(1., |n| n.factor);
+                        let tempo = t.bpm * factor;
+                        let badge = if factor == 1. {
+                            ""
+                        } else if factor > 1. {
+                            " ×2"
+                        } else {
+                            " ÷2"
+                        };
                         let extra = if active {
                             String::new()
                         } else {
-                            let delta = node.map_or(1., |n| n.factor) * t.bpm
-                                - self.lib.tracks[self.active].bpm;
+                            let delta = tempo
+                                - current.bpm
+                                    * self.graph.nodes.get(self.active).map_or(1., |n| n.factor);
                             let genre = match node {
                                 Some(n) if !n.missing && !self.graph.nodes[self.active].missing => {
                                     format!("{:.0}% genre", n.sim * 100.)
@@ -334,7 +360,7 @@ impl App {
                             };
                             format!(
                                 "   {delta:+.1}   ·   Steps {:+}   ·   {genre}",
-                                graph::steps(t.key, self.lib.tracks[self.active].key)
+                                graph::steps(t.key, current.key)
                             )
                         };
                         ui.allocate_ui_with_layout(
@@ -347,20 +373,22 @@ impl App {
                                 ui.add(
                                     Label::new(
                                         RichText::new(format!(
-                                            "{role}    {}    {} BPM{extra}",
+                                            "{role}    {}    {tempo} BPM{badge}{extra}",
                                             t.key.label(self.cfg.notation),
-                                            t.bpm
                                         ))
                                         .color(if active { ACCENT } else { MUTED })
                                         .size(13.),
                                     )
                                     .truncate(),
                                 );
+                                let title = RichText::new(format!("{}  —  {}", t.title, t.artist))
+                                    .size(16.);
                                 ui.add(
-                                    Label::new(
-                                        RichText::new(format!("{}  —  {}", t.title, t.artist))
-                                            .size(16.),
-                                    )
+                                    Label::new(if self.played.contains(&t.path) {
+                                        title.italics().color(Color32::LIGHT_GRAY)
+                                    } else {
+                                        title
+                                    })
                                     .truncate(),
                                 );
                             },
@@ -434,6 +462,12 @@ impl App {
                         t.title,
                         t.artist
                     );
+                    let label = RichText::new(label);
+                    let label = if self.played.contains(&t.path) {
+                        label.italics().color(Color32::LIGHT_GRAY)
+                    } else {
+                        label
+                    };
                     if ui
                         .add_sized(
                             [510., 30.],
@@ -477,6 +511,9 @@ impl eframe::App for App {
                         .and_then(|path| lib.tracks.iter().position(|t| t.path == path))
                         .unwrap_or_else(|| rand::random_range(0..lib.tracks.len().max(1)));
                     self.lib = lib;
+                    if let Some(track) = self.lib.tracks.get(self.active) {
+                        self.played.remove(&track.path);
+                    }
                     self.art = art::Art::new(frame.wgpu_render_state().unwrap(), ctx);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {

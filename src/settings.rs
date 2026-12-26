@@ -156,9 +156,14 @@ impl App {
                 });
                 ui.colored_label(MUTED, "More distant keys share the top and bottom bands.");
                 if ui
-                    .checkbox(&mut self.cfg.fold, "Include half-time and double-time BPM")
+                    .checkbox(&mut self.cfg.fold, "Include tracks in matching half- and double-time columns")
+                    .on_hover_text("Keep every native tempo and add ÷2 and ×2 copies only where a native BPM column exists.")
                     .changed()
                 {
+                    if !self.cfg.fold {
+                        self.active=self.graph.track_index(self.active);
+                        self.selected=self.selected.map(|i|self.graph.track_index(i));
+                    }
                     self.dirty = true;
                     self.save_config();
                 }
