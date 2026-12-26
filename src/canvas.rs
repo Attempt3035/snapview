@@ -1,0 +1,230 @@
+use super::*;
+use egui_wgpu::RenderState;
+
+fn key_color(key: music::Key) -> Color32 {
+    ecolor::Hsva::new(
+        key.0 as f32 / 12.,
+        if key.1 { 0.65 } else { 0.86 },
+        if key.1 { 1. } else { 0.66 },
+        1.,
+    )
+    .into()
+}
+fn label(p: &Painter, at: Pos2, text: &str, size: f32, color: Color32, width: f32) {
+    let mut job = text::LayoutJob::simple_singleline(
+        text.replace(['\r', '\n'], " "),
+        FontId::proportional(size),
+        color,
+    );
+    job.wrap = text::TextWrapping::truncate_at_width(width);
+    let galley = p.layout_job(job);
+    p.galley(at - vec2(galley.size().x / 2., 0.), galley, color);
+}
+impl App {
+    pub fn canvas(&mut self, ui: &mut Ui, state: &RenderState) {
+        let rect = ui.max_rect();
+        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+        let p = ui.painter_at(rect);
+        let (w, h, r, font) = self.cfg.size.dims();
+        let height = (rect.height() - 52.).max(h);
+        let center = rect.center() + vec2(0., 18. - font - 4.);
+        let g = &mut self.graph;
+        if self.dirty || g.height != height {
+            g.rebuild(
+                &self.lib.tracks,
+                self.active,
+                &self.cfg,
+                &self.weights,
+                height,
+            );
+            self.dirty = false;
+        }
+        if response.hovered() || response.dragged() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta);
+            let shift = if response.dragged() {
+                response.drag_delta().x
+            } else if scroll.x.abs() > scroll.y.abs() {
+                scroll.x
+            } else {
+                scroll.y
+            };
+            if shift != 0. {
+                g.focus = (g.focus - shift).clamp(0., g.columns.last().unwrap().right);
+                if response.dragged() {
+                    g.camera = g.focus;
+                }
+            }
+        }
+        if g.advance(ui.input(|i| i.stable_dt)) {
+            ui.ctx().request_repaint();
+        }
+        let origin = center - vec2(g.camera, 0.);
+        let ruler = rect.top() + 20.;
+        let line = Color32::from_rgb(42, 46, 53);
+        let active_x = g.nodes[self.active].target.x;
+        for col in &g.columns {
+            let left = origin.x + col.left;
+            let right = origin.x + col.right;
+            if right < rect.left() || left > rect.right() + 48. {
+                continue;
+            }
+            let current = (col.left..col.right).contains(&active_x);
+            if current {
+                p.rect_filled(
+                    Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom())),
+                    0.,
+                    Color32::from_rgb(19, 24, 31),
+                );
+            }
+            for x in [left, right] {
+                p.line_segment(
+                    [pos2(x, ruler - 6.), pos2(x, rect.bottom() - 10.)],
+                    Stroke::new(1_f32, line),
+                );
+            }
+            if col.gap > 0 {
+                p.text(
+                    pos2(left - 24., ruler),
+                    Align2::CENTER_CENTER,
+                    format!("+{}", col.gap),
+                    FontId::monospace(11.),
+                    MUTED,
+                );
+            }
+            let mid = ((left + right) / 2.)
+                .clamp(rect.left() + 42., rect.right() - 42.)
+                .clamp(left + 40., right - 40.);
+            p.text(
+                pos2(mid, ruler),
+                Align2::CENTER_CENTER,
+                format!("{} BPM", col.bpm),
+                FontId::monospace(13.),
+                if current { ACCENT } else { MUTED },
+            );
+        }
+        p.hline(rect.x_range(), ruler + 17., Stroke::new(1_f32, line));
+        let mut covers = Vec::new();
+        let mut hovered = None;
+        let time = ui.input(|i| i.time) as f32;
+        for (i, n) in g.nodes.iter().enumerate() {
+            let at = origin + n.pos;
+            if at.x + w / 2. < rect.left() || at.x - w / 2. > rect.right() {
+                continue;
+            }
+            let t = &self.lib.tracks[i];
+            let hover = response.hover_pos().is_some_and(|mouse| {
+                mouse.distance(at) < r + 5.
+                    || Rect::from_center_size(
+                        at + vec2(0., r + font + 5.),
+                        vec2(w - 16., font * 2. + 5.),
+                    )
+                    .contains(mouse)
+            });
+            if hover {
+                hovered = Some(i);
+            }
+            let color = key_color(t.key);
+            p.circle_filled(at, r, color);
+            if self.cfg.art {
+                covers.push((
+                    &t.path,
+                    at,
+                    if i == self.active {
+                        1.
+                    } else {
+                        0.15 + 0.85 * n.sim
+                    },
+                ));
+            }
+            if n.missing {
+                for j in 0..32 {
+                    let a = j as f32 * std::f32::consts::TAU / 32.;
+                    p.circle_filled(at + Vec2::angled(a) * (r + 3.), 1., MUTED);
+                }
+            }
+            if i == self.active {
+                let pulse = 0.5 + 0.5 * (time * 3.).sin();
+                p.circle_stroke(
+                    at,
+                    r + 6. + pulse * 2.,
+                    Stroke::new(3_f32, ACCENT.gamma_multiply(0.75 + 0.25 * pulse)),
+                );
+                ui.ctx().request_repaint_after(Duration::from_millis(32));
+            }
+            if self.selected == Some(i) || hover {
+                p.circle_stroke(
+                    at,
+                    r + if i == self.active { 3. } else { 6. },
+                    Stroke::new(
+                        if self.selected == Some(i) {
+                            2.5_f32
+                        } else {
+                            1.
+                        },
+                        TEXT,
+                    ),
+                );
+            }
+            let y = r + 9.;
+            label(&p, at + vec2(0., y), &t.title, font, TEXT, w - 16.);
+            label(
+                &p,
+                at + vec2(0., y + font + 2.),
+                &t.artist,
+                font - 2.,
+                MUTED,
+                w - 16.,
+            );
+            if n.factor != 1. {
+                p.text(
+                    at + vec2(r + 5., -r + 2.),
+                    Align2::CENTER_CENTER,
+                    if n.factor > 1. { "×2" } else { "÷2" },
+                    FontId::proportional(11.),
+                    ACCENT,
+                );
+            }
+        }
+        if self.cfg.art {
+            self.art.draw(state, &p, rect, r - 3., covers);
+        }
+        if response.double_clicked()
+            && let Some(i) = hovered
+        {
+            self.activate(i);
+            ui.ctx().request_repaint();
+        } else if response.clicked() {
+            self.selected = hovered;
+        }
+        if let Some(i) = hovered {
+            let t = &self.lib.tracks[i];
+            let n = &self.graph.nodes[i];
+            response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_ui_at_pointer(|ui| {
+                    ui.set_max_width(400.);
+                    ui.strong(&t.title);
+                    ui.label(&t.artist);
+                    ui.colored_label(
+                        ACCENT,
+                        format!("{} BPM   ·   {}", t.bpm, t.key.label(self.cfg.notation)),
+                    );
+                    if n.factor != 1. {
+                        ui.label(format!("Displayed at {} BPM", t.bpm * n.factor));
+                    }
+                    if !t.genres.is_empty() {
+                        ui.label(t.genres.iter().cloned().collect::<Vec<_>>().join(" · "));
+                    }
+                    if n.missing {
+                        ui.colored_label(WARNING, "No weighted genres");
+                    } else if self.graph.nodes[self.active].missing {
+                        ui.label("Genre comparison unavailable");
+                    } else {
+                        ui.label(format!("{:.0}% genre match", 100. * n.sim));
+                    }
+                });
+        } else if response.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+    }
+}

@@ -1,0 +1,43 @@
+# snapview
+
+A native macOS track browser for DJs. It reads existing tags, with no audio analysis, playback or deck integration.
+
+## Run
+
+Use [mise](https://mise.jdx.dev/) for the Rust toolchain pinned in `.config/mise.toml`.
+
+```sh
+mise install
+mise exec -- cargo run -- "/path/to/music"
+```
+
+Omit the folder to reopen the last library or choose a new one. The scan includes nested folders in a single view. Hidden entries and directory symlinks are skipped. Supported extensions: FLAC, MP3, WAV, AIF/AIFF, M4A, OGG and Opus. Files without valid BPM and key tags appear in Settings → Library.
+
+## Navigation
+
+| Action | Control |
+| --- | --- |
+| Browse BPM columns | Scroll or drag the canvas horizontally |
+| Select | Click a track or choose a search result |
+| Activate | Double-click a track or press Return on a selection |
+| Recenter | Space |
+| Search | ⌘F, then arrows and Return |
+| Rescan | ⌘R |
+| Settings | ⌘, |
+| Dismiss or deselect | Esc |
+
+Each column represents a rounded BPM, with width based on how many tracks fit vertically. Gaps show the count of skipped tempos. The blue pulse marks the active track; white marks a selection. Hover for the key, original BPM and genres. Half/double-time mode marks adjusted tempos with ×2 or ÷2.
+
+Clockwise wheel neighbors tend upward and counterclockwise neighbors downward. Space constraints can override these preferences. Closer keys and stronger genre matches favor positions near the active track. The color band encodes key; artwork saturation reflects weighted genre overlap. Dotted outlines indicate no usable genres.
+
+## Preferences
+
+Settings → Compatibility adjusts the overall influence and individual genre weights. A zero weight ignores that label. If either track lacks weighted genres, similarity defaults to neutral. Genre settings are saved on change in `.snapview.toml` at the selected folder root. Global preferences are in `~/Library/Application Support/snapview/settings.toml`. Music files and Serato sidecars are never written.
+
+## Checks
+
+```sh
+mise exec -- cargo fmt --check
+mise exec -- cargo test
+mise exec -- cargo clippy --all-targets -- -D warnings
+```

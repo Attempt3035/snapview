@@ -1,0 +1,102 @@
+use crate::music::{Notation, Weights};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Default, Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
+pub enum Size {
+    Compact,
+    #[default]
+    Medium,
+    Large,
+}
+impl Size {
+    pub fn dims(self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Compact => (90., 92., 22., 12.),
+            Self::Medium => (116., 116., 32., 14.),
+            Self::Large => (146., 146., 44., 16.),
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub folder: Option<PathBuf>,
+    pub size: Size,
+    pub art: bool,
+    pub notation: Notation,
+    pub fold: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            folder: None,
+            size: Size::Medium,
+            art: true,
+            notation: Notation::Camelot,
+            fold: false,
+        }
+    }
+}
+pub fn global() -> PathBuf {
+    directories::ProjectDirs::from("", "", "snapview")
+        .expect("macOS home directory")
+        .config_dir()
+        .join("settings.toml")
+}
+pub fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    match fs::read_to_string(path) {
+        Ok(data) => toml::from_str(&data).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+pub fn weights(root: &Path) -> Result<Weights, String> {
+    let w: Weights = load(&root.join(".snapview.toml"))?;
+    if w.version != 1
+        || !(0.0..=1.).contains(&w.influence)
+        || w.weights.values().any(|v| !(0.0..=2.).contains(v))
+    {
+        return Err("Unsupported or invalid .snapview.toml".into());
+    }
+    Ok(w)
+}
+pub fn save(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let data = toml::to_string_pretty(value).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create_new(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Cannot save {}: {e}", path.display())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn folder_round_trip() {
+        let root = std::env::temp_dir().join(format!("snapview-{}", rand::random::<u64>()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join(".snapview.toml");
+        let mut w = weights(&root).unwrap();
+        w.weights.insert("r&b".into(), 0.);
+        save(&path, &w).unwrap();
+        w.weights.insert("progressive house".into(), 1.6);
+        save(&path, &w).unwrap();
+        assert_eq!(weights(&root).unwrap().weights, w.weights);
+        fs::write(&path, "version = 2").unwrap();
+        assert!(weights(&root).is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}

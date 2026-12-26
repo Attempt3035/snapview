@@ -1,0 +1,203 @@
+use eframe::{
+    egui::*,
+    wgpu::{self, util::DeviceExt},
+};
+use egui_wgpu::{Callback, CallbackResources, CallbackTrait, RenderState};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+};
+
+type ResultImage = (PathBuf, Option<Vec<u8>>);
+pub struct Art {
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    cache: lru::LruCache<PathBuf, Option<wgpu::BindGroup>>,
+    pending: HashSet<PathBuf>,
+    tx: mpsc::SyncSender<PathBuf>,
+    rx: mpsc::Receiver<ResultImage>,
+}
+struct Batch {
+    pipeline: wgpu::RenderPipeline,
+    buffer: wgpu::Buffer,
+    bindings: Vec<wgpu::BindGroup>,
+}
+impl CallbackTrait for Batch {
+    fn paint(
+        &self,
+        _: PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        _: &CallbackResources,
+    ) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, self.buffer.slice(..));
+        for (i, b) in self.bindings.iter().enumerate() {
+            pass.set_bind_group(0, b, &[]);
+            pass.draw(0..4, i as u32..i as u32 + 1);
+        }
+    }
+}
+impl Art {
+    pub fn new(state: &RenderState, ctx: &Context) -> Self {
+        let device = &state.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cover"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("cover.wgsl").into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Circular cover"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 20,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: state.target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let (tx, jobs) = mpsc::sync_channel::<PathBuf>(12);
+        let jobs = Arc::new(Mutex::new(jobs));
+        let (results, rx) = mpsc::channel();
+        for _ in 0..2 {
+            let jobs = jobs.clone();
+            let results = results.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let Ok(path) = jobs.lock().unwrap().recv() else {
+                        break;
+                    };
+                    let pixels = crate::library::cover(&path);
+                    if results.send((path, pixels)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
+        Self {
+            pipeline,
+            sampler,
+            cache: lru::LruCache::new(512.try_into().unwrap()),
+            pending: Default::default(),
+            tx,
+            rx,
+        }
+    }
+    fn upload(&self, state: &RenderState, rgba: &[u8]) -> wgpu::BindGroup {
+        let texture = state.device.create_texture_with_data(
+            &state.queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            rgba,
+        );
+        state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &texture.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+    pub fn draw(
+        &mut self,
+        state: &RenderState,
+        painter: &Painter,
+        rect: Rect,
+        radius: f32,
+        mut covers: Vec<(&PathBuf, Pos2, f32)>,
+    ) {
+        while let Ok((path, data)) = self.rx.try_recv() {
+            self.pending.remove(&path);
+            let bind = data.map(|pixels| self.upload(state, &pixels));
+            self.cache.put(path, bind);
+        }
+        covers.sort_by(|a, b| {
+            a.1.distance_sq(rect.center())
+                .total_cmp(&b.1.distance_sq(rect.center()))
+        });
+        let mut bindings = Vec::new();
+        let mut bytes = Vec::new();
+        for (path, p, sat) in covers {
+            if let Some(entry) = self.cache.get(path) {
+                if let Some(b) = entry {
+                    let xy = (p - rect.center()) * 2. / rect.size();
+                    let r = Vec2::splat(radius) * 2. / rect.size();
+                    for v in [xy.x, xy.y, r.x, r.y, sat] {
+                        bytes.extend_from_slice(&v.to_ne_bytes());
+                    }
+                    bindings.push(b.clone());
+                }
+            } else if !self.pending.contains(path) && self.tx.try_send(path.clone()).is_ok() {
+                self.pending.insert(path.clone());
+            }
+        }
+        if bindings.is_empty() {
+            return;
+        }
+        let buffer = state
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: &bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        painter.add(Callback::new_paint_callback(
+            rect,
+            Batch {
+                pipeline: self.pipeline.clone(),
+                buffer,
+                bindings,
+            },
+        ));
+    }
+}

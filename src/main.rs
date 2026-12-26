@@ -1,0 +1,542 @@
+mod art;
+mod canvas;
+mod config;
+mod graph;
+mod library;
+mod music;
+mod settings;
+
+use config::Config;
+use eframe::egui::*;
+use library::Library;
+use music::Weights;
+use std::{
+    path::PathBuf,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const BG: Color32 = Color32::from_rgb(17, 19, 22);
+const PANEL: Color32 = Color32::from_rgb(26, 29, 34);
+const ACCENT: Color32 = Color32::from_rgb(80, 168, 255);
+const MUTED: Color32 = Color32::from_rgb(168, 178, 192);
+const TEXT: Color32 = Color32::from_rgb(243, 246, 250);
+const WARNING: Color32 = Color32::from_rgb(255, 191, 88);
+
+fn main() -> eframe::Result {
+    let root = std::env::args_os().nth(1).map(PathBuf::from);
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1360., 860.])
+            .with_min_inner_size([820., 520.]),
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "snapview",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, root)))),
+    )
+}
+
+#[derive(Default)]
+struct Search {
+    query: String,
+    index: usize,
+    open: bool,
+}
+struct App {
+    cfg: Config,
+    lib: Library,
+    weights: Weights,
+    graph: graph::Graph,
+    art: art::Art,
+    scan: Option<mpsc::Receiver<Library>>,
+    active: usize,
+    selected: Option<usize>,
+    dirty: bool,
+    restore: Option<PathBuf>,
+    settings: Option<settings::Tab>,
+    genres: settings::Table,
+    search: Search,
+    error: Option<String>,
+    weight_error: Option<String>,
+    save_at: Option<Instant>,
+    global_ok: bool,
+}
+impl App {
+    fn new(cc: &eframe::CreationContext, root: Option<PathBuf>) -> Self {
+        let ctx = &cc.egui_ctx;
+        ctx.set_theme(Theme::Dark);
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc")
+        {
+            let mut fonts = FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("Hiragino".into(), FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .get_mut(&FontFamily::Proportional)
+                .unwrap()
+                .push("Hiragino".into());
+            ctx.set_fonts(fonts);
+        }
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut style = (*ctx.style()).clone();
+        style.visuals = Visuals::dark();
+        style.visuals.panel_fill = PANEL;
+        style.visuals.window_fill = PANEL;
+        style.visuals.extreme_bg_color = BG;
+        style.visuals.widgets.noninteractive.fg_stroke.color = TEXT;
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(41, 46, 54);
+        style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(47, 54, 65);
+        style.visuals.widgets.inactive.fg_stroke.color = TEXT;
+        style.visuals.widgets.inactive.bg_stroke =
+            Stroke::new(1_f32, Color32::from_rgb(84, 95, 110));
+        style.visuals.selection.bg_fill = Color32::from_rgb(33, 86, 143);
+        style.spacing.button_padding = vec2(12., 7.);
+        style.spacing.item_spacing = vec2(9., 8.);
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(14.));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(14.));
+        ctx.set_style(style);
+        let cfg = config::load::<Config>(&config::global());
+        let mut app = Self {
+            restore: None,
+            error: cfg.as_ref().err().cloned(),
+            global_ok: cfg.is_ok(),
+            cfg: cfg.unwrap_or_default(),
+            lib: Default::default(),
+            weights: Default::default(),
+            graph: Default::default(),
+            art: art::Art::new(cc.wgpu_render_state.as_ref().unwrap(), ctx),
+            scan: None,
+            active: 0,
+            selected: None,
+            dirty: true,
+            settings: None,
+            genres: Default::default(),
+            search: Default::default(),
+            weight_error: None,
+            save_at: None,
+        };
+        if let Some(folder) = root.or_else(|| app.cfg.folder.clone()) {
+            app.open(folder, ctx);
+        }
+        app
+    }
+    fn save_config(&mut self) {
+        if !self.global_ok {
+            return;
+        }
+        let path = config::global();
+        if let Err(e) = std::fs::create_dir_all(path.parent().unwrap())
+            .map_err(|e| e.to_string())
+            .and_then(|_| config::save(&path, &self.cfg))
+        {
+            self.error = Some(e);
+        }
+    }
+    fn flush(&mut self) {
+        if self.save_at.take().is_some()
+            && let Some(root) = &self.cfg.folder
+            && let Err(e) = config::save(&root.join(".snapview.toml"), &self.weights)
+        {
+            self.error = Some(e);
+        }
+    }
+    fn pick(&mut self, ctx: &Context) {
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            self.open(path, ctx);
+        }
+    }
+    fn open(&mut self, root: PathBuf, ctx: &Context) {
+        if !root.is_dir() {
+            self.error = Some(format!("Folder unavailable: {}", root.display()));
+            return;
+        }
+        self.flush();
+        let root = root.canonicalize().unwrap_or(root);
+        self.restore = self.lib.tracks.get(self.active).map(|t| t.path.clone());
+        self.cfg.folder = Some(root.clone());
+        self.save_config();
+        let weights = config::weights(&root);
+        self.weight_error = weights.as_ref().err().cloned();
+        self.weights = weights.unwrap_or_default();
+        self.genres = Default::default();
+        self.search = Default::default();
+        self.lib = Library::default();
+        self.graph = Default::default();
+        self.selected = None;
+        self.dirty = true;
+        let (tx, rx) = mpsc::channel();
+        self.scan = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(library::scan(&root));
+            ctx.request_repaint();
+        });
+    }
+    fn activate(&mut self, i: usize) {
+        self.active = i;
+        self.selected = None;
+        self.dirty = true;
+    }
+    fn shortcuts(&mut self, ctx: &Context) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            self.settings = if self.settings.is_some() {
+                None
+            } else {
+                Some(settings::Tab::Library)
+            };
+            self.search.open = false;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R))
+            && self.scan.is_none()
+            && let Some(root) = self.cfg.folder.clone()
+        {
+            self.open(root, ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F))
+            && !self.lib.tracks.is_empty()
+        {
+            self.search.open = true;
+            self.settings = None;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if self.search.open {
+                self.search.open = false
+            } else if self.settings.is_some() {
+                self.settings = None
+            } else {
+                self.selected = None
+            }
+        }
+        if self.settings.is_some() || self.search.open || self.graph.nodes.is_empty() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Space)) {
+            self.graph.focus = self.graph.nodes[self.active].target.x;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Enter))
+            && let Some(idx) = self.selected
+        {
+            self.activate(idx);
+        }
+    }
+    fn header(&mut self, ctx: &Context) {
+        TopBottomPanel::top("header")
+            .exact_height(58.)
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(18, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(25., 26.), Sense::hover());
+                    for (i, h) in [8., 17., 25., 13., 7.].into_iter().enumerate() {
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(
+                                pos2(rect.left() + 2. + 5. * i as f32, rect.center().y),
+                                vec2(3., h),
+                            ),
+                            2.,
+                            ACCENT,
+                        );
+                    }
+                    ui.label(RichText::new("snapview").size(21.).strong());
+                    ui.add_space(10.);
+                    ui.separator();
+                    ui.add_space(6.);
+                    if let Some(root) = &self.cfg.folder {
+                        ui.add_sized(
+                            [115., 24.],
+                            Label::new(
+                                RichText::new(
+                                    root.file_name().unwrap_or_default().to_string_lossy(),
+                                )
+                                .strong(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(root.display().to_string());
+                        if self.scan.is_some() {
+                            ui.spinner();
+                        } else {
+                            ui.colored_label(MUTED, format!("{} tracks", self.lib.tracks.len()));
+                            if !self.lib.excluded.is_empty()
+                                && ui
+                                    .small_button(
+                                        RichText::new(format!(
+                                            "{} excluded",
+                                            self.lib.excluded.len()
+                                        ))
+                                        .color(WARNING),
+                                    )
+                                    .clicked()
+                            {
+                                self.settings = Some(settings::Tab::Library);
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("⚙  Settings").clicked() {
+                            self.settings = Some(settings::Tab::Library);
+                            self.search.open = false;
+                        }
+                        if ui.checkbox(&mut self.cfg.art, "Artwork").changed() {
+                            self.save_config();
+                        }
+                        if ui
+                            .add_enabled(!self.lib.tracks.is_empty(), Button::new("Search    ⌘F"))
+                            .clicked()
+                        {
+                            self.search.open = true;
+                            self.settings = None;
+                        }
+                    });
+                });
+            });
+    }
+    fn footer(&mut self, ctx: &Context) {
+        TopBottomPanel::bottom("footer")
+            .exact_height(68.)
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(20, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let width = if self.selected.is_none() {
+                        ui.available_width() - 130.
+                    } else {
+                        (ui.available_width() - 134.) / 2.
+                    };
+                    for (i, active) in [(Some(self.active), true), (self.selected, false)] {
+                        let Some(i) = i else { continue };
+                        let t = &self.lib.tracks[i];
+                        let node = self.graph.nodes.get(i);
+                        let extra = if active {
+                            String::new()
+                        } else {
+                            let delta = node.map_or(1., |n| n.factor) * t.bpm
+                                - self.lib.tracks[self.active].bpm;
+                            let genre = match node {
+                                Some(n) if !n.missing && !self.graph.nodes[self.active].missing => {
+                                    format!("{:.0}% genre", n.sim * 100.)
+                                }
+                                _ => "Genre N/A".to_owned(),
+                            };
+                            format!(
+                                "   {delta:+.1}   ·   Tier {}   ·   {genre}",
+                                1 + t.key.distance(self.lib.tracks[self.active].key)
+                            )
+                        };
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 48.),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                ui.spacing_mut().item_spacing.y = 4.;
+                                let role = if active { "ACTIVE" } else { "SELECTED" };
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!(
+                                            "{role}    {}    {} BPM{extra}",
+                                            t.key.label(self.cfg.notation),
+                                            t.bpm
+                                        ))
+                                        .color(if active { ACCENT } else { MUTED })
+                                        .size(13.),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!("{}  —  {}", t.title, t.artist))
+                                            .size(16.),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Recenter").on_hover_text("Space").clicked()
+                            && let Some(n) = self.graph.nodes.get(self.active)
+                        {
+                            self.graph.focus = n.target.x;
+                        }
+                    });
+                });
+            });
+    }
+    fn show_search(&mut self, ctx: &Context) {
+        let s = &mut self.search;
+        let mut open = true;
+        Window::new("Search tracks")
+            .anchor(Align2::CENTER_TOP, [0., 80.])
+            .resizable(false)
+            .collapsible(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(510.);
+                let field = ui.add(
+                    TextEdit::singleline(&mut s.query)
+                        .hint_text("Track title or artist")
+                        .desired_width(f32::INFINITY),
+                );
+                field.request_focus();
+                if field.changed() {
+                    s.index = 0;
+                }
+                let query = s.query.to_lowercase();
+                let matches: Vec<_> = self
+                    .lib
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        format!("{} {}", t.title, t.artist)
+                            .to_lowercase()
+                            .contains(&query)
+                    })
+                    .collect();
+                if matches.is_empty() {
+                    ui.label("No matches");
+                    return;
+                }
+                s.index = s.index.min(matches.len() - 1);
+                let mut jump = None;
+                if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+                    s.index = (s.index + 1) % matches.len();
+                }
+                if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+                    s.index = (s.index + matches.len() - 1) % matches.len();
+                }
+                if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                    jump = Some(matches[s.index].0);
+                }
+                let start = s
+                    .index
+                    .saturating_sub(4)
+                    .min(matches.len().saturating_sub(8));
+                for (j, &(i, t)) in matches.iter().enumerate().skip(start).take(8) {
+                    let label = format!(
+                        "{}   ·   {} BPM     {}  —  {}",
+                        t.key.label(self.cfg.notation),
+                        t.bpm,
+                        t.title,
+                        t.artist
+                    );
+                    if ui
+                        .add_sized(
+                            [510., 30.],
+                            Button::new(label).truncate().selected(j == s.index),
+                        )
+                        .clicked()
+                    {
+                        jump = Some(i);
+                    }
+                }
+                ui.colored_label(
+                    MUTED,
+                    format!(
+                        "{} matches    ·    ↑ ↓ navigate    ·    Enter to select",
+                        matches.len()
+                    ),
+                );
+                if let Some(i) = jump {
+                    self.selected = Some(i);
+                    self.graph.focus = self.graph.nodes[i].target.x;
+                    s.open = false;
+                    ctx.request_repaint();
+                }
+            });
+        s.open &= open;
+    }
+}
+impl eframe::App for App {
+    fn on_exit(&mut self) {
+        self.flush();
+    }
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.scan {
+            match rx.try_recv() {
+                Ok(lib) => {
+                    self.scan = None;
+                    self.active = self
+                        .restore
+                        .take()
+                        .and_then(|path| lib.tracks.iter().position(|t| t.path == path))
+                        .unwrap_or_else(|| rand::random_range(0..lib.tracks.len().max(1)));
+                    self.lib = lib;
+                    self.art = art::Art::new(frame.wgpu_render_state().unwrap(), ctx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = Some("Scan failed".into());
+                    self.scan = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(at) = self.save_at {
+            if at <= Instant::now() {
+                self.flush()
+            } else {
+                ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+            }
+        }
+        self.shortcuts(ctx);
+        self.header(ctx);
+        if let Some(msg) = self.error.clone().or(self.weight_error.clone()) {
+            TopBottomPanel::top("warning").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(WARNING, msg);
+                    if self.error.is_some() && ui.small_button("Dismiss").clicked() {
+                        self.error = None;
+                    }
+                });
+            });
+        }
+        if !self.lib.tracks.is_empty() {
+            self.footer(ctx);
+        }
+        CentralPanel::default()
+            .frame(Frame::new().fill(BG))
+            .show(ctx, |ui| {
+                if self.lib.tracks.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.4);
+                        if self.scan.is_some() {
+                            ui.spinner();
+                            ui.heading("Reading track metadata…");
+                        } else {
+                            ui.heading(if self.cfg.folder.is_some() {
+                                "No eligible tracks"
+                            } else {
+                                "Choose your music library"
+                            });
+                            ui.colored_label(MUTED, "Tracks need both a BPM and a musical key.");
+                            if ui.button("Select folder").clicked() {
+                                self.pick(ctx);
+                            }
+                        }
+                    });
+                } else {
+                    self.canvas(ui, frame.wgpu_render_state().unwrap());
+                }
+            });
+        if self.search.open {
+            self.show_search(ctx);
+        }
+        if self.settings.is_some() {
+            self.show_settings(ctx);
+        }
+    }
+}
