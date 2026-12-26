@@ -26,6 +26,33 @@ fn label(p: &Painter, at: Pos2, text: &str, size: f32, color: Color32, width: f3
     let galley = p.layout_job(job);
     p.galley(at - vec2(galley.size().x / 2., 0.), galley, color);
 }
+
+/// Hit-test a point against graph nodes (same criteria as hover in
+/// `canvas`). Used for tap-to-select on touch, where the release frame
+/// has no hover position.
+fn node_at_point(g: &crate::graph::Graph, origin: Pos2, field: Rect, mouse: Pos2) -> Option<usize> {
+    g.nodes.iter().position(|n| {
+        if n.opacity <= 0.5 {
+            return false;
+        }
+        let band = &g.bands[n.band];
+        let (w, r) = (band.width, n.radius);
+        let labels = band.lines as f32 * (band.font + 1.);
+        let at = origin + n.pos - vec2(0., n.label_offset);
+        if at.x + w / 2. < field.left() || at.x - w / 2. > field.right() {
+            return false;
+        }
+        field.contains(mouse)
+            && (mouse.distance(at) < r + 5.
+                || band.lines > 0
+                    && Rect::from_center_size(
+                        at + vec2(0., r + labels / 2. + 5.),
+                        vec2(w - 6., labels + 5.),
+                    )
+                    .contains(mouse))
+    })
+}
+
 impl App {
     pub fn canvas(&mut self, ui: &mut Ui, state: &RenderState) {
         let editable = self.selection_editable();
@@ -302,6 +329,41 @@ impl App {
             if new_selected != self.selected {
                 self.selected = new_selected;
                 self.after_selection_changed();
+            }
+        }
+        // Tap-to-select for touch: a press+release that barely moved is a
+        // tap on whatever is under the release point. (Touch releases have
+        // no hover position, so the clicked() path above misses them; the
+        // distance check keeps pan/scroll drags from selecting.)
+        if editable {
+            let pointer_events: Vec<(Pos2, bool)> = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            ..
+                        } => Some((*pos, *pressed)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for (pos, pressed) in pointer_events {
+                if pressed {
+                    self.tap_press = Some(pos);
+                } else if let Some(start) = self.tap_press.take()
+                    && field.contains(pos)
+                    && start.distance(pos) <= 16.
+                {
+                    let new_selected = node_at_point(&self.graph, origin, field, pos)
+                        .map(|i| self.graph.nodes[i].track);
+                    if new_selected != self.selected {
+                        self.selected = new_selected;
+                        self.after_selection_changed();
+                    }
+                }
             }
         }
         if let Some(i) = hovered {

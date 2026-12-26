@@ -219,6 +219,9 @@ struct App {
     remote_folder_label: Option<String>,
     suppress_next_handoff: bool,
     suppress_handoff_id: Option<TrackId>,
+    /// Press position of the pointer currently down on the canvas, for
+    /// tap-to-select (touch releases carry no hover position).
+    tap_press: Option<Pos2>,
 }
 impl App {
     fn new(cc: &eframe::CreationContext, root: Option<PathBuf>) -> Self {
@@ -299,6 +302,7 @@ impl App {
             remote_folder_label: None,
             suppress_next_handoff: false,
             suppress_handoff_id: None,
+            tap_press: None,
         };
         // Android is remote-only: never auto-open a local library folder.
         #[cfg(target_os = "android")]
