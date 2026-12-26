@@ -17,9 +17,9 @@ use music::Weights;
 use remote::protocol::{TrackId, ViewPrefs, ViewState};
 use remote::{RemoteController, RemoteEvent};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -53,6 +53,86 @@ struct SavedLocal {
     played: HashSet<TrackId>,
     serato: bool,
     weight_error: Option<String>,
+}
+
+/// Control messages for the background Serato→remote forwarder. It runs on
+/// its own thread because egui frames may not run at all while Serato stays
+/// frontmost and snapview is unfocused/occluded.
+enum SeratoSyncMsg {
+    Follow {
+        client: mpsc::Sender<remote::client::ClientCmd>,
+        library: Arc<HashMap<PathBuf, TrackId>>,
+        latest: Option<(PathBuf, i64)>,
+        played: HashSet<PathBuf>,
+    },
+    Unfollow,
+}
+
+/// Map a Serato snapshot onto library tracks. Returns the mapped active
+/// track (`None` when the latest deck load is outside the library, meaning
+/// "keep current active"), the mapped played set, and whether either
+/// Serato-derived signal changed since `last`.
+fn serato_sync_from_snapshot(
+    snapshot: &serato::Snapshot,
+    last_latest: &Option<(PathBuf, i64)>,
+    last_played: &HashSet<PathBuf>,
+    library: &HashMap<PathBuf, TrackId>,
+) -> (Option<TrackId>, Vec<TrackId>, bool) {
+    let active = snapshot
+        .latest
+        .as_ref()
+        .and_then(|(path, _)| library.get(path).copied());
+    let active_changed = snapshot.latest != *last_latest && active.is_some();
+    let played_changed = snapshot.played != *last_played;
+    let played = snapshot
+        .played
+        .iter()
+        .filter_map(|path| library.get(path).copied())
+        .collect();
+    (active, played, active_changed || played_changed)
+}
+
+fn spawn_serato_sync_forwarder(
+    snapshots: mpsc::Receiver<serato::Snapshot>,
+    control: mpsc::Receiver<SeratoSyncMsg>,
+) {
+    std::thread::spawn(move || {
+        let mut client: Option<mpsc::Sender<remote::client::ClientCmd>> = None;
+        let mut library: Arc<HashMap<PathBuf, TrackId>> = Arc::new(HashMap::new());
+        let mut last_latest: Option<(PathBuf, i64)> = None;
+        let mut last_played: HashSet<PathBuf> = HashSet::new();
+        loop {
+            match control.try_recv() {
+                Ok(SeratoSyncMsg::Follow {
+                    client: tx,
+                    library: lib,
+                    latest,
+                    played,
+                }) => {
+                    client = Some(tx);
+                    library = lib;
+                    last_latest = latest;
+                    last_played = played;
+                }
+                Ok(SeratoSyncMsg::Unfollow) => client = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+            match snapshots.recv_timeout(Duration::from_millis(100)) {
+                Ok(snapshot) => {
+                    let (active, played, changed) =
+                        serato_sync_from_snapshot(&snapshot, &last_latest, &last_played, &library);
+                    last_latest = snapshot.latest.clone();
+                    last_played = snapshot.played.clone();
+                    if changed && let Some(tx) = &client {
+                        let _ = tx.send(remote::client::ClientCmd::SeratoSync { active, played });
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
 }
 
 fn main() -> eframe::Result {
@@ -95,6 +175,7 @@ struct App {
     search: Search,
     serato: serato::Integration,
     watcher: serato::Watcher,
+    serato_sync: mpsc::Sender<SeratoSyncMsg>,
     error: Option<String>,
     weight_error: Option<String>,
     save_at: Option<Instant>,
@@ -148,6 +229,10 @@ impl App {
             .insert(TextStyle::Button, FontId::proportional(14.));
         ctx.set_global_style(style);
         let cfg = config::load::<Config>(&config::global());
+        let watcher = serato::Watcher::spawn(ctx);
+        let serato_snapshots = watcher.subscribe();
+        let (serato_sync_tx, serato_sync_rx) = mpsc::channel();
+        spawn_serato_sync_forwarder(serato_snapshots, serato_sync_rx);
         let mut app = Self {
             error: cfg.as_ref().err().cloned(),
             global_ok: cfg.is_ok(),
@@ -165,7 +250,8 @@ impl App {
             genres: Default::default(),
             search: Default::default(),
             serato: Default::default(),
-            watcher: serato::Watcher::spawn(ctx),
+            watcher,
+            serato_sync: serato_sync_tx,
             weight_error: None,
             save_at: None,
             remote: RemoteController::new(),
@@ -337,6 +423,28 @@ impl App {
             self.remote.sync_follower(state);
         }
     }
+    /// Point the background Serato forwarder at the client worker so deck
+    /// loads and played changes reach the remote even when no UI frames run.
+    fn follow_serato_in_background(&self) {
+        if let Some(client) = self.remote.client_sender() {
+            let library = Arc::new(
+                self.lib
+                    .tracks
+                    .iter()
+                    .map(|t| (t.path.clone(), t.id))
+                    .collect::<HashMap<_, _>>(),
+            );
+            let _ = self.serato_sync.send(SeratoSyncMsg::Follow {
+                client,
+                library,
+                latest: self.watcher.latest.clone(),
+                played: self.watcher.played.clone(),
+            });
+        }
+    }
+    fn unfollow_serato_in_background(&self) {
+        let _ = self.serato_sync.send(SeratoSyncMsg::Unfollow);
+    }
     fn start_serving(&mut self, ctx: &Context) {
         if !self.remote.is_local() || self.scan.is_some() {
             if self.scan.is_some() {
@@ -356,6 +464,7 @@ impl App {
             weight_error: self.weight_error.take(),
         });
         self.serato.clear();
+        self.unfollow_serato_in_background();
         self.search = Default::default();
         self.art.clear();
         self.cover_asked.clear();
@@ -431,9 +540,11 @@ impl App {
             });
         let state = self.follower_state();
         self.remote.connect(ctx, addr, method, payload, state);
+        self.follow_serato_in_background();
     }
     fn disconnect_following(&mut self) {
         self.remote.disconnect();
+        self.unfollow_serato_in_background();
     }
     fn poll_remote(&mut self) {
         let events = self.remote.poll();
@@ -996,6 +1107,7 @@ impl App {
 }
 impl eframe::App for App {
     fn on_exit(&mut self) {
+        self.unfollow_serato_in_background();
         self.serato.clear();
         if self.remote.is_serving() {
             self.persist_serving();
@@ -1168,5 +1280,82 @@ impl eframe::App for App {
             let path = self.lib.tracks[i].path.clone();
             self.serato.request(Some(path), ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod serato_sync_tests {
+    use super::*;
+
+    fn library() -> HashMap<PathBuf, TrackId> {
+        let a = TrackId::from_path(std::path::Path::new("/music/a.flac"));
+        let b = TrackId::from_path(std::path::Path::new("/music/b.flac"));
+        HashMap::from([
+            (PathBuf::from("/music/a.flac"), a),
+            (PathBuf::from("/music/b.flac"), b),
+        ])
+    }
+
+    #[test]
+    fn known_latest_and_played_changes_are_reported() {
+        let lib = library();
+        let a = lib[&PathBuf::from("/music/a.flac")];
+        let b = lib[&PathBuf::from("/music/b.flac")];
+        let last = serato::Snapshot::default();
+        let snapshot = serato::Snapshot {
+            latest: Some((PathBuf::from("/music/b.flac"), 10)),
+            played: HashSet::from([PathBuf::from("/music/a.flac")]),
+        };
+        let (active, played, changed) =
+            serato_sync_from_snapshot(&snapshot, &last.latest, &last.played, &lib);
+        assert!(changed);
+        assert_eq!(active, Some(b));
+        assert_eq!(played, vec![a]);
+    }
+
+    #[test]
+    fn outside_latest_keeps_active_but_played_changes_still_flow() {
+        let lib = library();
+        let a = lib[&PathBuf::from("/music/a.flac")];
+        let last = serato::Snapshot {
+            latest: Some((PathBuf::from("/music/a.flac"), 1)),
+            played: HashSet::new(),
+        };
+        // Latest load outside the library, played unchanged: no signal,
+        // mirroring the UI path which only activates known tracks.
+        let outside = serato::Snapshot {
+            latest: Some((PathBuf::from("/elsewhere/c.flac"), 2)),
+            played: HashSet::new(),
+        };
+        let (active, _, changed) =
+            serato_sync_from_snapshot(&outside, &last.latest, &last.played, &lib);
+        assert!(!changed);
+        assert_eq!(active, None);
+
+        // Same outside latest, but a played change: report played with
+        // active=None ("keep current").
+        let played_change = serato::Snapshot {
+            latest: outside.latest.clone(),
+            played: HashSet::from([PathBuf::from("/music/a.flac")]),
+        };
+        // In the live forwarder, last_latest has already advanced to the
+        // outside load; only the played change fires.
+        let (active, played, changed) =
+            serato_sync_from_snapshot(&played_change, &outside.latest, &outside.played, &lib);
+        assert!(changed);
+        assert_eq!(active, None);
+        assert_eq!(played, vec![a]);
+    }
+
+    #[test]
+    fn unchanged_snapshot_is_not_reported() {
+        let lib = library();
+        let snapshot = serato::Snapshot {
+            latest: Some((PathBuf::from("/music/a.flac"), 1)),
+            played: HashSet::from([PathBuf::from("/music/a.flac")]),
+        };
+        let (_, _, changed) =
+            serato_sync_from_snapshot(&snapshot, &snapshot.latest, &snapshot.played, &lib);
+        assert!(!changed);
     }
 }

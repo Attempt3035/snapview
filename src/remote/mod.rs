@@ -327,6 +327,11 @@ impl RemoteController {
             let _ = tx.send(ClientCmd::SyncState(state));
         }
     }
+    /// Sender for background threads forwarding Serato state without going
+    /// through UI frames.
+    pub fn client_sender(&self) -> Option<Sender<ClientCmd>> {
+        self.client_tx.clone()
+    }
     pub fn disconnect(&mut self) {
         if let Some(tx) = &self.client_tx {
             let _ = tx.send(ClientCmd::Disconnect);
@@ -1143,6 +1148,56 @@ mod extra_loopback_tests {
             None,
             "reconnect must re-check art and purge the stale cover again"
         );
+        ctx.send(ClientCmd::Shutdown).ok();
+        server_tx.send(ServerCmd::Stop).ok();
+    }
+
+    #[test]
+    fn background_serato_sync_reaches_remote_and_none_keeps_active() {
+        let (_ss, client_store, server_tx, server_rx, addr, code) = start_server("seratosync");
+        let (lib, id) = sample_library();
+        let (ctx, crx) = spawn_client(client_store.clone(), None);
+        ctx.send(ClientCmd::Connect {
+            addr: addr.clone(),
+            method: AuthMethod::Code(code),
+            payload: Some(ClientPayload {
+                library: lib,
+                folder_label: Some("music".into()),
+                has_folder: true,
+            }),
+            state: follower_state(),
+        })
+        .unwrap();
+        wait_connected(&crx);
+
+        let wait_serato = |expect_active: Option<TrackId>, expect_played: &[TrackId]| {
+            while let Ok(ev) = server_rx.recv_timeout(Duration::from_secs(5)) {
+                if let ServerEvent::SeratoState { active, played, .. } = ev
+                    && active == expect_active
+                    && played == expect_played
+                {
+                    return;
+                }
+            }
+            panic!("expected SeratoState active={expect_active:?} played={expect_played:?}");
+        };
+
+        // As sent by the background forwarder when Serato stays frontmost.
+        ctx.send(ClientCmd::SeratoSync {
+            active: Some(id),
+            played: Vec::new(),
+        })
+        .unwrap();
+        wait_serato(Some(id), &[]);
+
+        // A later played-only change keeps the current active track.
+        ctx.send(ClientCmd::SeratoSync {
+            active: None,
+            played: vec![id],
+        })
+        .unwrap();
+        wait_serato(Some(id), &[id]);
+
         ctx.send(ClientCmd::Shutdown).ok();
         server_tx.send(ServerCmd::Stop).ok();
     }

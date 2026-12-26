@@ -47,6 +47,14 @@ pub enum ClientCmd {
     },
     Disconnect,
     SyncState(FollowerState),
+    /// Serato-derived state forwarded from a background thread while no UI
+    /// frames are running. `active: None` means "keep the current active"
+    /// (the latest deck load was outside this library); `played` is the
+    /// full mapped played set.
+    SeratoSync {
+        active: Option<TrackId>,
+        played: Vec<TrackId>,
+    },
     Shutdown,
 }
 
@@ -784,6 +792,25 @@ pub fn spawn_client(
                         let _ = w.send(OutFrame::Control(Message::SeratoState {
                             active: state.active,
                             played: state.played.clone(),
+                        }));
+                    }
+                }
+                ClientCmd::SeratoSync { active, played } => {
+                    // Background path: update only the Serato-derived
+                    // fields, leaving the remote-owned view/selection in
+                    // `stored.state` untouched. `active: None` keeps the
+                    // current active track.
+                    if let Some(s) = &mut stored {
+                        if let Some(active) = active {
+                            s.state.active = Some(active);
+                        }
+                        s.state.played = played.clone();
+                    }
+                    if let Some(w) = &writer {
+                        let current = stored.as_ref().and_then(|s| s.state.active).or(active);
+                        let _ = w.send(OutFrame::Control(Message::SeratoState {
+                            active: current,
+                            played,
                         }));
                     }
                 }

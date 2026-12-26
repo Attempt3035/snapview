@@ -6,7 +6,10 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
     time::{Duration, Instant},
 };
 
@@ -225,23 +228,29 @@ fn check(db: &Connection, id: i64, query: &str) -> rusqlite::Result<Match> {
 
 /// Live view of Serato's session state, read from its catalog.
 #[derive(Clone, Default, PartialEq)]
-struct Snapshot {
+pub struct Snapshot {
     /// Most recently loaded file and its load timestamp.
-    latest: Option<(PathBuf, i64)>,
+    pub latest: Option<(PathBuf, i64)>,
     /// Files Serato flags as played in the current session.
-    played: HashSet<PathBuf>,
+    pub played: HashSet<PathBuf>,
 }
 
 /// Watches deck loads and session plays. Passive and read-only, so it runs
-/// regardless of the outgoing handoff setting.
+/// regardless of the outgoing handoff setting. Snapshots are broadcast to
+/// the UI watcher and to any background subscribers (see `subscribe`), so
+/// follower mode can forward Serato state to a remote even while snapview
+/// itself is unfocused/occluded and no UI frames are running.
 pub struct Watcher {
     pub latest: Option<(PathBuf, i64)>,
     pub played: HashSet<PathBuf>,
     updates: Receiver<Snapshot>,
+    listeners: Arc<Mutex<Vec<Sender<Snapshot>>>>,
 }
 impl Watcher {
     pub fn spawn(ctx: &Context) -> Self {
         let (tx, updates) = mpsc::channel();
+        let listeners = Arc::new(Mutex::new(vec![tx]));
+        let listeners_thread = listeners.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let mut last = Snapshot::default();
@@ -251,7 +260,12 @@ impl Watcher {
                 if let Ok(snapshot) = read_status() {
                     if snapshot != last {
                         last = snapshot.clone();
-                        if tx.send(snapshot).is_err() {
+                        let alive = {
+                            let mut senders = listeners_thread.lock().unwrap();
+                            senders.retain(|tx| tx.send(snapshot.clone()).is_ok());
+                            !senders.is_empty()
+                        };
+                        if !alive {
                             break;
                         }
                         ctx.request_repaint();
@@ -266,7 +280,16 @@ impl Watcher {
             latest: None,
             played: Default::default(),
             updates,
+            listeners,
         }
+    }
+
+    /// Subscribe to future snapshots on a background channel. Unlike
+    /// `refresh`, this does not depend on UI frames running.
+    pub fn subscribe(&self) -> Receiver<Snapshot> {
+        let (tx, rx) = mpsc::channel();
+        self.listeners.lock().unwrap().push(tx);
+        rx
     }
 
     /// Apply pending updates; reports (latest changed, played changed).
