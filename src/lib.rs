@@ -1286,12 +1286,6 @@ impl eframe::App for App {
             }
         }
         self.shortcuts(ctx);
-        self.party.update(
-            !cfg!(target_os = "android") && self.remote.is_local(),
-            &self.lib,
-            &self.watcher.live,
-            ctx,
-        );
         self.header(root);
         if let Some(msg) = self.error.clone().or(self.weight_error.clone()) {
             Panel::top("warning").show(root, |ui| {
@@ -1305,6 +1299,8 @@ impl eframe::App for App {
         }
         if !self.lib.tracks.is_empty() {
             self.footer(root);
+        } else if self.remote.is_local() {
+            self.party_sidebar(root);
         }
         CentralPanel::default()
             .frame(Frame::new().fill(BG))
@@ -1369,6 +1365,15 @@ impl eframe::App for App {
         if self.settings.is_some() {
             self.show_settings(ctx);
         }
+        // Capture even the last click before switching to Serato (UI frames
+        // may stop while this window is in the background).
+        self.party.update(
+            !cfg!(target_os = "android") && self.remote.is_local() && self.scan.is_none(),
+            &self.lib,
+            self.selected,
+            &self.watcher.live,
+            ctx,
+        );
         // Hand off only on a new selection. Activation and Escape leave the
         // queue intact; it expires on its own or is replaced by the next pick.
         let selected_id = self

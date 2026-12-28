@@ -481,6 +481,12 @@ impl App {
             return;
         }
         // Local.
+        if !cfg!(target_os = "android") {
+            ui.strong("LAN Party");
+            ui.label(self.party.status());
+            ui.colored_label(MUTED,"On this LAN, Snapview shares the open deck or, if none is available, your selection.");
+            ui.separator();
+        }
         ui.strong("Remote connection");
         ui.label(if cfg!(target_os = "android") {
             "Use this device as the selection screen (remote). Pair the follower computer with the code shown here."

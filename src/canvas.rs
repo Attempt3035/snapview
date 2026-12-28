@@ -98,64 +98,14 @@ fn party_column(
                 ui.spacing_mut().item_spacing.x = 0.;
                 ui.horizontal(|ui| {
                     for peer in members {
-                        let song = &peer.song;
-                        let (cell, response) =
-                            ui.allocate_exact_size(vec2(width, row.height()), Sense::hover());
-                        let p = ui.painter_at(cell);
-                        let r = (band.radius + 3.).min(row.height() * 0.4).min(33.);
-                        let at = pos2(cell.left() + r + 6., cell.center().y);
-                        p.circle_filled(at, r, key_color(song.key));
-                        if cfg.art
-                            && r > 4.
-                            && let Some(art) = &peer.art
-                        {
-                            let size = Vec2::splat(2. * (r - 2.5));
-                            Image::new((art.id(), size))
-                                .corner_radius(255)
-                                .paint_at(ui, Rect::from_center_size(at, size));
-                        }
-                        let left = at.x + r + 5.;
-                        let x = (left + cell.right() - 4.) / 2.;
-                        let w = (cell.right() - left - 4.).max(1.);
-                        let line = (row.height() / 3.4).clamp(8., 16.);
-                        let y = cell.center().y;
-                        label(
-                            &p,
-                            pos2(x, y - line * 1.5),
-                            &song.device,
-                            line * 0.8,
-                            MUTED,
-                            w,
-                            false,
+                        party_card(
+                            ui,
+                            peer,
+                            cfg,
+                            vec2(width, row.height()),
+                            band.radius + 3.,
+                            Some(active),
                         );
-                        label(
-                            &p,
-                            pos2(x, y - line * 0.5),
-                            &song.title,
-                            line * 0.91,
-                            TEXT,
-                            w,
-                            false,
-                        );
-                        let bpm = format!("{} BPM · {}", song.bpm, song.key.label(cfg.notation));
-                        label(
-                            &p,
-                            pos2(x, y + line * 0.5),
-                            &bpm,
-                            line * 0.8,
-                            ACCENT,
-                            w,
-                            false,
-                        );
-                        response.on_hover_ui_at_pointer(|ui| {
-                            ui.strong(&song.device);
-                            ui.label(&song.title);
-                            ui.label(&song.artist);
-                            ui.colored_label(
-                                ACCENT,
-                                format!("{bpm} · {:+} steps", graph::steps(song.key, active)),
-                            );
-                        });
                     }
                 });
             });
@@ -167,7 +117,111 @@ fn party_column(
     );
 }
 
+fn party_card(
+    ui: &mut Ui,
+    peer: &party::Peer,
+    cfg: &Config,
+    size: Vec2,
+    radius: f32,
+    active: Option<music::Key>,
+) {
+    let song = &peer.song;
+    let (cell, response) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter_at(cell);
+    let r = radius.min(cell.height() * 0.4).min(33.);
+    let at = pos2(cell.left() + r + 6., cell.center().y);
+    p.circle_filled(at, r, key_color(song.key));
+    if cfg.art
+        && r > 4.
+        && let Some(art) = &peer.art
+    {
+        let size = Vec2::splat(2. * (r - 2.5));
+        Image::new((art.id(), size))
+            .corner_radius(255)
+            .paint_at(ui, Rect::from_center_size(at, size));
+    }
+    let left = at.x + r + 5.;
+    let x = (left + cell.right() - 4.) / 2.;
+    let w = (cell.right() - left - 4.).max(1.);
+    let line = (cell.height() / 3.4).clamp(8., 16.);
+    let y = cell.center().y;
+    let device = if song.selected {
+        format!("Selected · {}", song.device)
+    } else {
+        song.device.clone()
+    };
+    label(
+        &p,
+        pos2(x, y - line * 1.5),
+        &device,
+        line * 0.8,
+        MUTED,
+        w,
+        false,
+    );
+    label(
+        &p,
+        pos2(x, y - line * 0.5),
+        &song.title,
+        line * 0.91,
+        TEXT,
+        w,
+        false,
+    );
+    let bpm = format!("{} BPM · {}", song.bpm, song.key.label(cfg.notation));
+    label(
+        &p,
+        pos2(x, y + line * 0.5),
+        &bpm,
+        line * 0.8,
+        ACCENT,
+        w,
+        false,
+    );
+    response.on_hover_ui_at_pointer(|ui| {
+        ui.strong(&device);
+        ui.label(&song.title);
+        ui.label(&song.artist);
+        if let Some(active) = active {
+            ui.colored_label(
+                ACCENT,
+                format!("{bpm} · {:+} steps", graph::steps(song.key, active)),
+            );
+        } else {
+            ui.colored_label(ACCENT, bpm);
+        }
+    });
+}
+
 impl App {
+    /// Without a local reference key there are no compatibility rows.
+    pub fn party_sidebar(&self, root: &mut Ui) {
+        let peers = self.party.peers();
+        if peers.is_empty() {
+            return;
+        }
+        Panel::left("party")
+            .exact_size(245.)
+            .resizable(false)
+            .show(root, |ui| {
+                ui.add_space(10.);
+                ui.colored_label(ACCENT, format!("LAN PARTY  ·  {}", peers.len()));
+                ui.separator();
+                ScrollArea::vertical().show(ui, |ui| {
+                    for peer in &peers {
+                        party_card(
+                            ui,
+                            peer,
+                            &self.cfg,
+                            vec2(ui.available_width(), 80.),
+                            30.,
+                            None,
+                        );
+                    }
+                });
+            });
+    }
+
     pub fn canvas(&mut self, ui: &mut Ui, state: &RenderState) {
         let editable = self.selection_editable();
         let full = ui.max_rect();

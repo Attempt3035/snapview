@@ -27,6 +27,8 @@ pub struct Song {
     pub artist: String,
     pub key: Key,
     pub bpm: f32,
+    #[serde(default)]
+    pub selected: bool,
 }
 
 #[derive(Clone)]
@@ -41,18 +43,60 @@ type Peers = Arc<Mutex<BTreeMap<u64, Peer>>>;
 type Live = Arc<Mutex<Option<PathBuf>>>;
 
 #[derive(Default)]
+struct Sources {
+    paths: HashSet<PathBuf>,
+    live: Live,
+    selection: Live,
+}
+
+impl Sources {
+    fn current(&self) -> Option<(PathBuf, bool)> {
+        if let Some(path) = self
+            .live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|p| self.paths.contains(*p))
+        {
+            return Some((path.clone(), false));
+        }
+        self.selection
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|path| (path, true))
+    }
+}
+
+#[derive(Default)]
 pub struct Party {
     stop: Option<mpsc::Sender<()>>,
     peers: Peers,
+    selection: Live,
+    status: Arc<Mutex<String>>,
 }
 
 impl Party {
-    pub fn update(&mut self, local: bool, lib: &library::Library, live: &Live, ctx: &Context) {
-        if !local || lib.tracks.is_empty() {
+    pub fn update(
+        &mut self,
+        local: bool,
+        lib: &library::Library,
+        selected: Option<usize>,
+        live: &Live,
+        ctx: &Context,
+    ) {
+        if !local {
             if self.stop.take().is_some() {
-                self.peers = Peers::default();
+                *self = Self::default();
             }
             return;
+        }
+        let path = selected.and_then(|i| lib.tracks.get(i)).map(|t| &t.path);
+        {
+            let mut current = self.selection.lock().unwrap();
+            if current.as_ref() != path {
+                *current = path.cloned();
+            }
         }
         if self.stop.is_some() {
             return;
@@ -60,12 +104,16 @@ impl Party {
         let (tx, rx) = mpsc::channel();
         self.stop = Some(tx);
         // The worker follows deck changes even while the window is occluded.
-        let paths = lib.tracks.iter().map(|t| t.path.clone()).collect();
-        let (peers, live, ctx) = (self.peers.clone(), live.clone(), ctx.clone());
+        let sources = Sources {
+            paths: lib.tracks.iter().map(|t| t.path.clone()).collect(),
+            live: live.clone(),
+            selection: self.selection.clone(),
+        };
+        let (peers, status, ctx) = (self.peers.clone(), self.status.clone(), ctx.clone());
         std::thread::spawn(move || {
             while rx.try_recv() == Err(mpsc::TryRecvError::Empty) {
-                if let Err(err) = run(&paths, &live, &peers, &ctx, &rx) {
-                    eprintln!("LAN Party unavailable: {err}");
+                if let Err(err) = run(&sources, &status, &peers, &ctx, &rx) {
+                    *status.lock().unwrap() = format!("UDP {PORT} unavailable: {err}");
                     peers.lock().unwrap().clear();
                     ctx.request_repaint();
                     if rx.recv_timeout(Duration::from_secs(3)).is_ok() {
@@ -79,6 +127,10 @@ impl Party {
     pub fn peers(&self) -> Vec<Peer> {
         self.peers.lock().unwrap().values().cloned().collect()
     }
+
+    pub fn status(&self) -> String {
+        self.status.lock().unwrap().clone()
+    }
 }
 
 fn hello(id: u64) -> Vec<u8> {
@@ -89,7 +141,7 @@ fn short(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
-fn announcement(id: u64, path: &Path) -> Option<Vec<u8>> {
+fn announcement(id: u64, path: &Path, selected: bool) -> Option<Vec<u8>> {
     let t = library::track(path).ok()?;
     let song = Song {
         device: short(&hostname_or("DJ")),
@@ -97,6 +149,7 @@ fn announcement(id: u64, path: &Path) -> Option<Vec<u8>> {
         artist: short(&t.artist),
         key: t.key,
         bpm: t.bpm,
+        selected,
     };
     let pixels = library::cover(path).and_then(|data| image::RgbaImage::from_raw(256, 256, data));
     encode(id, rand::random(), &song, pixels.as_ref())
@@ -188,8 +241,8 @@ fn networks() -> Vec<(u32, u32)> {
 }
 
 fn run(
-    paths: &HashSet<PathBuf>,
-    live: &Live,
+    sources: &Sources,
+    status: &Mutex<String>,
     peers: &Peers,
     ctx: &Context,
     stop: &mpsc::Receiver<()>,
@@ -203,6 +256,7 @@ fn run(
     let mut next = Instant::now();
     let mut nets = Vec::new();
     let mut sent = HashMap::<Ipv4Addr, Instant>::new();
+    let mut discovered = HashMap::<u64, Instant>::new();
     let mut current = None;
     let mut reply = None;
     // Winsock reports WSAEMSGSIZE instead of truncating oversized packets.
@@ -210,16 +264,45 @@ fn run(
     while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
         if Instant::now() >= next {
             next = Instant::now() + PERIOD;
-            let active = live.lock().unwrap().clone().filter(|p| paths.contains(p));
+            let active = sources.current();
             if current != active || (active.is_some() && reply.is_none()) {
                 current = active;
-                reply = current.as_ref().and_then(|p| announcement(me, p));
+                reply = current
+                    .as_ref()
+                    .and_then(|(p, selected)| announcement(me, p, *selected));
             }
             nets = networks();
+            let mut broadcast = false;
             for &(net, mask) in &nets {
-                let _ = socket.send_to(&beacon, (Ipv4Addr::from(net | !mask), PORT));
+                broadcast |= socket
+                    .send_to(&beacon, (Ipv4Addr::from(net | !mask), PORT))
+                    .is_ok();
             }
             sent.retain(|_, at| at.elapsed() < TTL);
+            discovered.retain(|_, at| at.elapsed() < TTL);
+            let sharing = match (&current, &reply) {
+                (None, _) => "Listening · select a track to share",
+                (Some(_), None) => "Unable to read track",
+                (Some((_, true)), _) => "Sharing selection",
+                (Some((_, false)), _) => "Sharing Serato deck",
+            };
+            let message = if broadcast {
+                format!(
+                    "{sharing} · {} other devices detected · UDP {PORT}",
+                    discovered.len()
+                )
+            } else {
+                format!("No available IPv4 broadcast network on UDP {PORT}")
+            };
+            let changed = {
+                let mut text = status.lock().unwrap();
+                let changed = *text != message;
+                *text = message;
+                changed
+            };
+            if changed {
+                ctx.request_repaint()
+            }
             let mut list = peers.lock().unwrap();
             let before = list.len();
             list.retain(|_, peer| peer.seen.elapsed() < TTL);
@@ -253,6 +336,9 @@ fn run(
         let Some(id) = sender(bytes, me) else {
             continue;
         };
+        if discovered.len() < MAX_PEERS || discovered.contains_key(&id) {
+            discovered.insert(id, Instant::now());
+        }
         if len == beacon.len() {
             if let Some(data) = &reply
                 && (sent.len() < MAX_PEERS || sent.contains_key(&ip))
@@ -313,7 +399,37 @@ mod tests {
             artist: "DJ".into(),
             key: Key(6, true),
             bpm: 125.5,
+            selected: false,
         }
+    }
+
+    #[test]
+    fn selection_is_shared_until_a_local_deck_is_available() {
+        let track = PathBuf::from("track.mp3");
+        let sources = Sources {
+            paths: HashSet::from([track.clone()]),
+            ..Default::default()
+        };
+        assert_eq!(sources.current(), None);
+        *sources.selection.lock().unwrap() = Some(track.clone());
+        assert_eq!(sources.current(), Some((track.clone(), true)));
+        *sources.live.lock().unwrap() = Some("outside.mp3".into());
+        assert_eq!(sources.current(), Some((track.clone(), true)));
+        *sources.live.lock().unwrap() = Some(track.clone());
+        assert_eq!(sources.current(), Some((track, false)));
+        *sources.selection.lock().unwrap() = None;
+        *sources.live.lock().unwrap() = None;
+        assert_eq!(sources.current(), None);
+    }
+
+    #[test]
+    fn selection_flag_is_compatible_with_original_deck_packets() {
+        let old = serde_json::json!({"device":"DJ","title":"Song","artist":"Artist","bpm":120,"key":[3,false]});
+        let mut song: Song = serde_json::from_value(old).unwrap();
+        assert!(!song.selected);
+        song.selected = true;
+        let bytes = encode(5, 6, &song, None).unwrap();
+        assert!(decode(&bytes).unwrap().1.selected);
     }
 
     #[test]

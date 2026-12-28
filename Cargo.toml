@@ -38,11 +38,13 @@ jni = "0.22.5"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = {version="0.3.2",default-features=false,features=["std","NSRunningApplication","NSWorkspace","libc"]}
 objc2 = "0.6.5"
-rusqlite = "0.44.0"
 tempfile = "3.27.0"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Older macOS system libraries lack sqlite3_error_offset and sqlite3_set_clientdata.
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
