@@ -2,8 +2,11 @@ mod art;
 mod canvas;
 mod config;
 mod graph;
+#[cfg(target_os = "android")]
+mod immersive;
 mod library;
 mod music;
+mod party;
 mod remote;
 mod serato;
 mod settings;
@@ -138,10 +141,16 @@ fn run_with_options(mut options: eframe::NativeOptions, root: Option<PathBuf>) -
         .with_inner_size([1360., 860.])
         .with_min_inner_size([820., 520.]);
     options.renderer = eframe::Renderer::Wgpu;
+    #[cfg(target_os = "android")]
+    let activity = options.android_app.clone().expect("NativeActivity");
     eframe::run_native(
         "snapview",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, root)))),
+        Box::new(move |cc| {
+            #[cfg(target_os = "android")]
+            immersive::install(&cc.egui_ctx, activity);
+            Ok(Box::new(App::new(cc, root)))
+        }),
     )
 }
 
@@ -170,8 +179,9 @@ pub fn android_main(app: android_activity::AndroidApp) {
     );
     // A DJ remote screen must not sleep mid-set.
     app.set_window_flags(
-        android_activity::WindowManagerFlags::KEEP_SCREEN_ON,
-        android_activity::WindowManagerFlags::empty(),
+        android_activity::WindowManagerFlags::KEEP_SCREEN_ON
+            | android_activity::WindowManagerFlags::FULLSCREEN,
+        android_activity::WindowManagerFlags::FORCE_NOT_FULLSCREEN,
     );
     let options = eframe::NativeOptions {
         android_app: Some(app),
@@ -210,6 +220,7 @@ struct App {
     save_at: Option<Instant>,
     global_ok: bool,
     remote: RemoteController,
+    party: party::Party,
     saved_local: Option<SavedLocal>,
     pending_ids: Option<(Option<TrackId>, Option<TrackId>, HashSet<TrackId>)>,
     cover_asked: HashSet<TrackId>,
@@ -295,6 +306,7 @@ impl App {
             weight_error: None,
             save_at: None,
             remote: RemoteController::new(),
+            party: party::Party::default(),
             saved_local: None,
             pending_ids: None,
             cover_asked: Default::default(),
@@ -506,6 +518,7 @@ impl App {
             return;
         }
         self.flush();
+        self.party = Default::default();
         self.saved_local = Some(SavedLocal {
             lib: std::mem::take(&mut self.lib),
             weights: std::mem::take(&mut self.weights),
@@ -605,6 +618,7 @@ impl App {
             });
         let state = self.follower_state();
         self.serato.clear();
+        self.party = Default::default();
         self.remote.connect(ctx, addr, method, payload, state);
         self.follow_serato_in_background();
     }
@@ -746,6 +760,7 @@ impl App {
             return;
         }
         self.flush();
+        self.party = Default::default();
         let root = root.canonicalize().unwrap_or(root);
         #[cfg(windows)]
         self.watcher.set_root(&root);
@@ -1181,6 +1196,7 @@ impl App {
 }
 impl eframe::App for App {
     fn on_exit(&mut self) {
+        self.party = Default::default();
         self.unfollow_serato_in_background();
         self.serato.clear();
         if self.remote.is_serving() {
@@ -1270,6 +1286,12 @@ impl eframe::App for App {
             }
         }
         self.shortcuts(ctx);
+        self.party.update(
+            !cfg!(target_os = "android") && self.remote.is_local(),
+            &self.lib,
+            &self.watcher.live,
+            ctx,
+        );
         self.header(root);
         if let Some(msg) = self.error.clone().or(self.weight_error.clone()) {
             Panel::top("warning").show(root, |ui| {

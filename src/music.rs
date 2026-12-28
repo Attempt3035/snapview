@@ -10,7 +10,7 @@ pub enum Notation {
 }
 
 // Zero-based wheel position; major and minor share their wheel position.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Key(pub u8, pub bool);
 const MINOR: [&str; 12] = [
     "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#",

@@ -72,7 +72,10 @@ fn resolve(db: &Connection, drive: char, id: &str, size: u64) -> Result<String, 
     }
 }
 
-pub(super) fn status(db: &Connection, root: Option<&Path>) -> Result<Snapshot, String> {
+pub(super) fn status(
+    db: &Connection,
+    root: Option<&Path>,
+) -> Result<(Snapshot, Option<PathBuf>), String> {
     let drive = root
         .and_then(Path::to_str)
         .and_then(volume)
@@ -119,26 +122,34 @@ pub(super) fn status(db: &Connection, root: Option<&Path>) -> Result<Snapshot, S
             },
         )
         .optional()
-        .map_err(|e| e.to_string())?
-        .flatten();
+        .map_err(|e| e.to_string())?.flatten();
+    let live = super::live_asset(db);
     let mut stmt = db
         .prepare(
             "SELECT a.portable_id,l.path,a.file_size,
              EXISTS(SELECT 1 FROM asset b WHERE b.location_id IN (SELECT id FROM location)
                     AND b.portable_id=a.portable_id COLLATE NOCASE
-                    AND b.id!=a.id AND b.is_missing=0)
+                    AND b.id!=a.id AND b.is_missing=0),a.id,a.dj_recently_played
          FROM asset a JOIN location l ON l.id=a.location_id
-         WHERE a.dj_recently_played!=0 AND a.is_missing=0",
+         WHERE (a.dj_recently_played!=0 OR a.id=?1) AND a.is_missing=0",
         )
         .map_err(|e| e.to_string())?;
-    let played = stmt
-        .query_map([], map)
-        .and_then(|rows| {
-            rows.filter_map(Result::transpose)
-                .collect::<rusqlite::Result<_>>()
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(Snapshot { latest, played })
+    let mut playing = None;
+    let mut played = std::collections::HashSet::new();
+    stmt.query_map([live], |row| {
+        if let Some(path) = map(row)? {
+            if Some(row.get::<_, i64>(4)?) == live {
+                playing = Some(path.clone());
+            }
+            if row.get::<_, bool>(5)? {
+                played.insert(path);
+            }
+        }
+        Ok(())
+    })
+    .and_then(|rows| rows.collect::<rusqlite::Result<()>>())
+    .map_err(|e| e.to_string())?;
+    Ok((Snapshot { latest, played }, playing))
 }
 
 #[cfg(test)]
@@ -154,8 +165,9 @@ mod tests {
         let (_, id) = split(path.to_str().unwrap()).unwrap();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE location(id,path); INSERT INTO location VALUES(1,NULL);
+            CREATE TABLE history_session(id,start_time,end_time); INSERT INTO history_session VALUES(1,1,-1);
             CREATE TABLE asset(id,location_id,portable_id,is_missing,file_size,dj_recently_played,file_name,name,artist);
-            CREATE TABLE history_entry(asset_id,start_time); INSERT INTO history_entry VALUES(1,22);").unwrap();
+            CREATE TABLE history_entry(asset_id,start_time,end_time,session_id); INSERT INTO history_entry VALUES(1,22,-1,1);").unwrap();
         db.execute(
             "INSERT INTO asset VALUES(1,1,?1,0,5,1,?2,'Track','Artist')",
             [id.as_str(), path.file_name().unwrap().to_str().unwrap()],
@@ -165,11 +177,12 @@ mod tests {
             super::super::lookup(&db, &path).unwrap(),
             (1, "Track Artist".into())
         );
-        let snapshot = status(&db, Some(&root)).unwrap();
+        let (snapshot, live) = status(&db, Some(&root)).unwrap();
+        assert_eq!(live.as_ref(), Some(&path));
         assert_eq!(snapshot.latest, Some((path.clone(), 22)));
         assert!(snapshot.played.contains(&path));
         std::fs::remove_file(&path).unwrap();
-        assert!(status(&db, Some(&root)).unwrap().played.is_empty());
+        assert!(status(&db, Some(&root)).unwrap().0.played.is_empty());
     }
     #[test]
     fn volume_relative_ids() {
@@ -188,11 +201,11 @@ mod tests {
         db.execute_batch("CREATE TABLE location(id,path); INSERT INTO location VALUES(1,NULL),(2,'F:/');
             CREATE TABLE asset(id,location_id,portable_id,is_missing,file_size,dj_recently_played);
             INSERT INTO asset VALUES(1,1,'Music/A.mp3',0,55,1);
-            CREATE TABLE history_entry(asset_id,start_time); INSERT INTO history_entry VALUES(1,22);").unwrap();
+            CREATE TABLE history_entry(asset_id,start_time,end_time,session_id); INSERT INTO history_entry VALUES(1,22,-1,1);").unwrap();
         assert_eq!(resolve(&db, 'E', "music/a.mp3", 55).unwrap(), "Music/A.mp3");
         assert!(resolve(&db, 'E', "Music/A.mp3", 56).is_err());
         assert!(lookup_id(&db, Path::new("relative")).is_err());
-        assert!(status(&db, None).unwrap().latest.is_none());
+        assert!(status(&db, None).unwrap().0.latest.is_none());
         db.execute_batch("UPDATE location SET path='F:/' WHERE id=1")
             .unwrap();
         assert!(resolve(&db, 'E', "Music/A.mp3", 55).is_err());

@@ -1,3 +1,9 @@
+// Apple Clang 12 paired with the macOS 12 SDK rejects format_arg on
+// NSBundle's NSAttributedString return type. Foundation allows overriding
+// this optional format-checking annotation before importing its headers.
+#if defined(__apple_build_version__) && __apple_build_version__ < 13000000
+#define NS_FORMAT_ARGUMENT(A)
+#endif
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include <dlfcn.h>

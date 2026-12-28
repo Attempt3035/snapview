@@ -53,10 +53,139 @@ fn node_at_point(g: &crate::graph::Graph, origin: Pos2, field: Rect, mouse: Pos2
     })
 }
 
+fn party_column(
+    ui: &mut Ui,
+    rect: Rect,
+    bands: &[graph::Band],
+    active: music::Key,
+    peers: &[party::Peer],
+    cfg: &Config,
+) {
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0., PANEL);
+    p.text(
+        pos2(rect.center().x, rect.top() + 20.),
+        Align2::CENTER_CENTER,
+        format!("LAN PARTY  ·  {}", peers.len()),
+        FontId::monospace(12.),
+        ACCENT,
+    );
+    let center = rect.center().y + 19.;
+    for (i, band) in bands.iter().enumerate() {
+        let row = Rect::from_center_size(
+            pos2(rect.center().x, center + band.y),
+            vec2(rect.width(), band.height),
+        );
+        p.hline(
+            row.x_range(),
+            row.top(),
+            Stroke::new(1., Color32::from_rgb(42, 46, 53)),
+        );
+        let members: Vec<_> = peers
+            .iter()
+            .filter(|peer| graph::band_index(peer.song.key, active, bands) == i)
+            .collect();
+        if members.is_empty() || row.height() < 1. {
+            continue;
+        }
+        let mut child = ui.new_child(UiBuilder::new().max_rect(row));
+        child.set_clip_rect(row.intersect(ui.clip_rect()));
+        let width = (row.width() / members.len() as f32).max(170.);
+        ScrollArea::horizontal()
+            .id_salt(("party row", band.step))
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                ui.horizontal(|ui| {
+                    for peer in members {
+                        let song = &peer.song;
+                        let (cell, response) =
+                            ui.allocate_exact_size(vec2(width, row.height()), Sense::hover());
+                        let p = ui.painter_at(cell);
+                        let r = (band.radius + 3.).min(row.height() * 0.4).min(33.);
+                        let at = pos2(cell.left() + r + 6., cell.center().y);
+                        p.circle_filled(at, r, key_color(song.key));
+                        if cfg.art
+                            && r > 4.
+                            && let Some(art) = &peer.art
+                        {
+                            let size = Vec2::splat(2. * (r - 2.5));
+                            Image::new((art.id(), size))
+                                .corner_radius(255)
+                                .paint_at(ui, Rect::from_center_size(at, size));
+                        }
+                        let left = at.x + r + 5.;
+                        let x = (left + cell.right() - 4.) / 2.;
+                        let w = (cell.right() - left - 4.).max(1.);
+                        let line = (row.height() / 3.4).clamp(8., 16.);
+                        let y = cell.center().y;
+                        label(
+                            &p,
+                            pos2(x, y - line * 1.5),
+                            &song.device,
+                            line * 0.8,
+                            MUTED,
+                            w,
+                            false,
+                        );
+                        label(
+                            &p,
+                            pos2(x, y - line * 0.5),
+                            &song.title,
+                            line * 0.91,
+                            TEXT,
+                            w,
+                            false,
+                        );
+                        let bpm = format!("{} BPM · {}", song.bpm, song.key.label(cfg.notation));
+                        label(
+                            &p,
+                            pos2(x, y + line * 0.5),
+                            &bpm,
+                            line * 0.8,
+                            ACCENT,
+                            w,
+                            false,
+                        );
+                        response.on_hover_ui_at_pointer(|ui| {
+                            ui.strong(&song.device);
+                            ui.label(&song.title);
+                            ui.label(&song.artist);
+                            ui.colored_label(
+                                ACCENT,
+                                format!("{bpm} · {:+} steps", graph::steps(song.key, active)),
+                            );
+                        });
+                    }
+                });
+            });
+    }
+    p.vline(
+        rect.right(),
+        rect.y_range(),
+        Stroke::new(1., Color32::from_rgb(48, 68, 89)),
+    );
+}
+
 impl App {
     pub fn canvas(&mut self, ui: &mut Ui, state: &RenderState) {
         let editable = self.selection_editable();
-        let rect = ui.max_rect();
+        let full = ui.max_rect();
+        let peers = self.party.peers();
+        let mut rect = full;
+        if !peers.is_empty() {
+            let outer = self.cfg.separate_steps.min(3) as i8 + 1;
+            let key = self.lib.tracks[self.active].key;
+            let mut occupied = HashSet::new();
+            let shared_row = peers.iter().any(|peer| {
+                !occupied.insert(graph::steps(peer.song.key, key).clamp(-outer, outer))
+            });
+            rect.min.x += if shared_row {
+                (full.width() * 0.36).clamp(245., 380.)
+            } else {
+                (full.width() * 0.26).clamp(180., 245.)
+            };
+        }
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let field = Rect::from_min_max(rect.min + vec2(48., 38.), rect.max);
         let p = ui.painter_at(Rect::from_min_max(pos2(field.left(), rect.top()), rect.max));
@@ -112,6 +241,16 @@ impl App {
         let active_node = &g.nodes[g.active_node];
         let active_track = &self.lib.tracks[active_node.track];
         let active_key = active_track.key;
+        if !peers.is_empty() {
+            party_column(
+                ui,
+                Rect::from_min_max(full.min, pos2(rect.left(), full.bottom())),
+                &g.bands,
+                active_key,
+                &peers,
+                &self.cfg,
+            );
+        }
         let active_bin = (active_track.bpm * active_node.factor).round() as i32;
         for col in &g.columns {
             let left = origin.x + col.left;

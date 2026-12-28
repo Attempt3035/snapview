@@ -2707,6 +2707,7 @@ dependencies = [
  "id3",
  "if-addrs",
  "image",
+ "jni",
  "lofty",
  "lru",
  "objc2 0.6.5",

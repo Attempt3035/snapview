@@ -286,6 +286,8 @@ pub struct Snapshot {
 /// follower mode can forward Serato state to a remote even while snapview
 /// itself is unfocused/occluded and no UI frames are running.
 pub struct Watcher {
+    /// Open deck entry for LAN Party; never publish a previous session's last load.
+    pub live: Arc<Mutex<Option<PathBuf>>>,
     #[cfg(target_os = "macos")]
     search_only: Arc<AtomicBool>,
     #[cfg(windows)]
@@ -305,6 +307,8 @@ impl Watcher {
         *self.root.lock().unwrap() = Some(path.to_owned());
     }
     pub fn spawn(ctx: &Context, _cfg: &crate::config::Config) -> Self {
+        let live = Arc::new(Mutex::new(None));
+        let worker_live = live.clone();
         #[cfg(target_os = "macos")]
         let search_only = Arc::new(AtomicBool::new(_cfg.serato_search_only));
         #[cfg(target_os = "macos")]
@@ -329,11 +333,12 @@ impl Watcher {
                 #[cfg(target_os = "macos")]
                 let status = if worker_search_only.load(Ordering::Relaxed) {
                     // Don't follow stale history left behind by a different Serato version.
-                    Ok(Snapshot::default())
+                    Ok((Snapshot::default(), None))
                 } else {
                     read_status(None)
                 };
-                if let Ok(snapshot) = status {
+                if let Ok((snapshot, playing)) = status {
+                    *worker_live.lock().unwrap() = playing;
                     if snapshot != last {
                         last = snapshot.clone();
                         let alive = {
@@ -348,11 +353,13 @@ impl Watcher {
                     }
                     std::thread::sleep(Duration::from_millis(1000));
                 } else {
+                    *worker_live.lock().unwrap() = None;
                     std::thread::sleep(Duration::from_millis(5000));
                 }
             }
         });
         Self {
+            live,
             #[cfg(target_os = "macos")]
             search_only,
             #[cfg(windows)]
@@ -385,7 +392,23 @@ impl Watcher {
     }
 }
 
-fn read_status(_root: Option<&Path>) -> Result<Snapshot, String> {
+// A finished session may contain entries with no end timestamp. Require
+// both the latest session and its deck entry to be open before sharing.
+fn live_asset(db: &Connection) -> Option<i64> {
+    db.query_row(
+        "SELECT e.asset_id FROM history_entry e
+         JOIN history_session s ON s.id=e.session_id
+         WHERE s.id=(SELECT id FROM history_session ORDER BY start_time DESC,id DESC LIMIT 1)
+           AND (s.end_time IS NULL OR s.end_time<=0)
+           AND (e.end_time IS NULL OR e.end_time<=0)
+         ORDER BY e.start_time DESC,e.rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+fn read_status(_root: Option<&Path>) -> Result<(Snapshot, Option<PathBuf>), String> {
     let db = catalog()?;
     #[cfg(windows)]
     return windows_paths::status(&db, _root);
@@ -412,7 +435,15 @@ fn read_status(_root: Option<&Path>) -> Result<Snapshot, String> {
             .map_err(|e| e.to_string())?
             .into_iter()
             .collect();
-        Ok(Snapshot { latest, played })
+        let live = live_asset(&db).and_then(|id| {
+            db.query_row(
+                "SELECT portable_id FROM asset WHERE id=?1 AND is_missing=0",
+                [id],
+                |r| Ok(PathBuf::from("/").join(r.get::<_, String>(0)?)),
+            )
+            .ok()
+        });
+        Ok((Snapshot { latest, played }, live))
     }
 }
 
@@ -518,6 +549,24 @@ fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn party_only_shares_open_decks_in_the_current_session() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE history_session(id,start_time,end_time);
+            CREATE TABLE history_entry(session_id,asset_id,start_time,end_time);
+            INSERT INTO history_session VALUES(1,10,20),(2,30,-1);
+            INSERT INTO history_entry VALUES(1,11,12,-1),(2,22,35,-1),(2,33,40,NULL);",
+        )
+        .unwrap();
+        assert_eq!(live_asset(&db), Some(33));
+        db.execute("UPDATE history_entry SET end_time=45 WHERE asset_id=33", [])
+            .unwrap();
+        assert_eq!(live_asset(&db), Some(22));
+        db.execute("UPDATE history_session SET end_time=50 WHERE id=2", [])
+            .unwrap();
+        assert_eq!(live_asset(&db), None);
+    }
     fn catalog() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(

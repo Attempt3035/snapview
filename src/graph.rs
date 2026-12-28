@@ -16,6 +16,11 @@ pub fn steps(key: Key, active: Key) -> i8 {
     sign * key.distance(active)
 }
 
+pub fn band_index(key: Key, active: Key, bands: &[Band]) -> usize {
+    let outer = (bands.len() / 2) as i8;
+    (outer - steps(key, active).clamp(-outer, outer)) as usize
+}
+
 // Use the uncompressed wheel: a sign change through zero is not a wrap.
 fn wrap(key: Key, old: Key, new: Key) -> f32 {
     if key.0 == old.0 || key.0 == new.0 {
@@ -182,7 +187,6 @@ impl Graph {
         let fresh = self.nodes.len() != count || self.height != height;
         self.height = height;
         self.bands = bands(cfg, height);
-        let outer = (self.bands.len() / 2) as i8;
         let old_key = self.key.replace(a.key).unwrap_or(a.key);
         let old = std::mem::take(&mut self.columns);
         self.nodes.resize(count, Node::default());
@@ -213,7 +217,7 @@ impl Graph {
             n.start_offset = n.label_offset;
             n.start_opacity = n.opacity;
             n.wrap = wrap(t.key, old_key, a.key);
-            n.band = (outer - steps(t.key, a.key).clamp(-outer, outer)) as usize;
+            n.band = band_index(t.key, a.key, &self.bands);
             let bpm = (t.bpm * n.factor).round() as i32;
             groups
                 .entry(bpm)
@@ -451,6 +455,17 @@ mod tests {
         assert_eq!(steps(a, Key(11, true)), -1);
         assert_eq!(steps(Key(10, true), a), -2);
         assert_eq!(steps(Key(1, true), a), 3);
+        let rows = bands(&Config::default(), 720.);
+        for key in [
+            a,
+            Key(0, false),
+            Key(1, false),
+            Key(10, false),
+            Key(5, true),
+        ] {
+            let band = &rows[band_index(key, a, &rows)];
+            assert_eq!(band.step, steps(key, a).clamp(-4, 4));
+        }
     }
 
     #[test]

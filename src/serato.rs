@@ -67,6 +67,7 @@ mod stub {
     }
 
     pub struct Watcher {
+        pub live: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
         pub latest: Option<(PathBuf, i64)>,
         pub played: HashSet<PathBuf>,
         listeners: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<Snapshot>>>>,
@@ -74,6 +75,7 @@ mod stub {
     impl Watcher {
         pub fn spawn(_ctx: &Context, _cfg: &crate::config::Config) -> Self {
             Self {
+                live: Default::default(),
                 latest: None,
                 played: Default::default(),
                 listeners: Default::default(),
