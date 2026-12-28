@@ -1,7 +1,10 @@
 //! One-shot handoff to Serato's All search. No commands to load or play.
+use super::Handoff;
 use eframe::egui::Context;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::NSWorkspace;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -38,8 +41,11 @@ impl Integration {
         *self = Self::default();
     }
 
-    pub fn request(&mut self, path: Option<PathBuf>, ctx: &Context) {
+    pub fn request(&mut self, path: Option<PathBuf>, cfg: &crate::config::Config, ctx: &Context) {
         self.clear();
+        let Some(mode) = super::handoff_mode(cfg) else {
+            return;
+        };
         self.status = Some(Ok("Checking…"));
         let (tx, rx) = mpsc::channel();
         let (cancel, stop) = mpsc::channel();
@@ -52,7 +58,7 @@ impl Integration {
                 ctx.request_repaint();
             };
             let result = if let Some(path) = path {
-                select(&path, &stop, |msg| update(Ok(msg)))
+                select(&path, mode, &stop, |msg| update(Ok(msg)))
             } else {
                 #[cfg(target_os = "macos")]
                 let result = bridge(&["authorize"]).map(|_| "Authorized");
@@ -81,11 +87,12 @@ impl Integration {
 /// outcome is reported through `done`.
 pub fn handoff_background(
     path: PathBuf,
+    mode: Handoff,
     done: impl FnOnce(Outcome) + Send + 'static,
 ) -> Sender<()> {
     let (cancel, stop) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let result = select(&path, &stop, |_| {});
+        let result = select(&path, mode, &stop, |_| {});
         if stop
             .try_recv()
             .is_err_and(|e| e == mpsc::TryRecvError::Empty)
@@ -279,6 +286,8 @@ pub struct Snapshot {
 /// follower mode can forward Serato state to a remote even while snapview
 /// itself is unfocused/occluded and no UI frames are running.
 pub struct Watcher {
+    #[cfg(target_os = "macos")]
+    search_only: Arc<AtomicBool>,
     #[cfg(windows)]
     root: Arc<Mutex<Option<PathBuf>>>,
     pub latest: Option<(PathBuf, i64)>,
@@ -287,11 +296,19 @@ pub struct Watcher {
     listeners: Arc<Mutex<Vec<Sender<Snapshot>>>>,
 }
 impl Watcher {
+    #[cfg(target_os = "macos")]
+    pub fn set_search_only(&self, enabled: bool) {
+        self.search_only.store(enabled, Ordering::Relaxed);
+    }
     #[cfg(windows)]
     pub fn set_root(&self, path: &Path) {
         *self.root.lock().unwrap() = Some(path.to_owned());
     }
-    pub fn spawn(ctx: &Context) -> Self {
+    pub fn spawn(ctx: &Context, _cfg: &crate::config::Config) -> Self {
+        #[cfg(target_os = "macos")]
+        let search_only = Arc::new(AtomicBool::new(_cfg.serato_search_only));
+        #[cfg(target_os = "macos")]
+        let worker_search_only = search_only.clone();
         #[cfg(windows)]
         let root = Arc::new(Mutex::new(None::<PathBuf>));
         #[cfg(windows)]
@@ -307,9 +324,16 @@ impl Watcher {
                 // previous snapshot stays in force until the catalog recovers.
                 #[cfg(windows)]
                 let root = worker_root.lock().unwrap().clone();
-                #[cfg(not(windows))]
-                let root = None::<PathBuf>;
-                if let Ok(snapshot) = read_status(root.as_deref()) {
+                #[cfg(windows)]
+                let status = read_status(root.as_deref());
+                #[cfg(target_os = "macos")]
+                let status = if worker_search_only.load(Ordering::Relaxed) {
+                    // Don't follow stale history left behind by a different Serato version.
+                    Ok(Snapshot::default())
+                } else {
+                    read_status(None)
+                };
+                if let Ok(snapshot) = status {
                     if snapshot != last {
                         last = snapshot.clone();
                         let alive = {
@@ -329,6 +353,8 @@ impl Watcher {
             }
         });
         Self {
+            #[cfg(target_os = "macos")]
+            search_only,
             #[cfg(windows)]
             root,
             latest: None,
@@ -390,12 +416,37 @@ fn read_status(_root: Option<&Path>) -> Result<Snapshot, String> {
     }
 }
 
-fn select(path: &Path, stop: &Receiver<()>, progress: impl Fn(&'static str)) -> Outcome {
+fn select(
+    path: &Path,
+    mode: Handoff,
+    stop: &Receiver<()>,
+    progress: impl Fn(&'static str),
+) -> Outcome {
     #[cfg(windows)]
     let pid = windows::find()?;
     #[cfg(target_os = "macos")]
     let pid = bridge(&["check"])?;
-    let (id, query) = lookup(&catalog()?, path)?;
+    // Never downgrade a failed verified lookup to an unverified search.
+    let (id, query) = match mode {
+        Handoff::Verified => {
+            let (id, query) = lookup(&catalog()?, path)?;
+            (Some(id), query)
+        }
+        #[cfg(target_os = "macos")]
+        Handoff::SearchOnly => {
+            let track = crate::library::track(path)?;
+            let artist = if track.artist == "Unknown" {
+                ""
+            } else {
+                &track.artist
+            };
+            let query = format!("{} {artist}", track.title)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (None, query)
+        }
+    };
     progress("Queued · switch to Serato");
     let start = Instant::now();
     while !frontmost(&pid) {
@@ -411,15 +462,20 @@ fn select(path: &Path, stop: &Receiver<()>, progress: impl Fn(&'static str)) -> 
         return Err("Serato lost focus".into());
     }
     #[cfg(windows)]
-    if lookup(&catalog()?, path)? != (id, query.clone()) {
+    if let Some(id) = id
+        && lookup(&catalog()?, path)? != (id, query.clone())
+    {
         return Err("Serato library changed while queued. Select again.".into());
     }
     #[cfg(windows)]
     windows::search(&pid, &query, stop)?;
     #[cfg(target_os = "macos")]
-    if bridge(&["search", &query])? != pid {
+    if bridge(&["search", &pid, &query])? != pid {
         return Err("Serato restarted".into());
     }
+    let Some(id) = id else {
+        return Ok("Search sent · select manually in Serato");
+    };
     let db = catalog()?;
     let mut confirmed = false;
     let mut state = Match::Pending;

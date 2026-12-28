@@ -47,11 +47,14 @@ The handoff waits until Serato is frontmost, so browsing in snapview is uninterr
 Requirements:
 
 - Serato DJ Pro with your music in its library (files must be imported and not missing).
-- macOS 27.3 or later: allow **Snapview Serato Bridge** to access only **Serato DJ Pro** under Privacy & Security → System & App Protection Override → Choose Apps. Use Settings → Serato → Request access.
-- macOS builds require Xcode command line tools for the bundled bridge helper.
+- macOS: launch Serato, then use **Settings → Serato → Request access**. On macOS 27.3 or later allow **Snapview Serato Bridge** to access only **Serato DJ Pro** under Privacy & Security → System & App Protection Override → Choose Apps.
+- Earlier macOS versions grant general Accessibility permission to the bridge. On Big Sur, open **System Preferences → Security & Privacy → Privacy → Accessibility**, unlock the pane and enable **Snapview Serato Bridge**. On Ventura and later use **System Settings → Privacy & Security → Accessibility**. Retry after granting access. The helper sends events only to the foreground Serato process. A rebuild may require removing and re-adding the helper.
+- macOS builds use Apple Clang from the Xcode Command Line Tools. The helper targets macOS 11 and later and does not require a Swift compiler.
 - Windows: run both apps normally, without administrator privileges. Use **Settings → Serato → Check connection** to check the main window and catalog. This check sends no keys.
 
 Serato's catalog is opened read-only to resolve and verify file paths, follow deck loads and read the current session's played tracks. Snapview does not edit Serato's database.
+
+**Older Serato on Mac:** Verified handoff and session tracking require the Serato DJ Pro 4 SQLite catalog. [Serato DJ Pro 4.0](https://serato.com/dj/pro/downloads/4.0.0) lists macOS 13 Ventura and later, so on Big Sur with an older Serato release enable **Settings → Serato → Search only (older Serato versions)**. This also applies to remote selections on that Mac. Snapview enters the local title and artist into All search and stops before Return. Choose the correct result and load it yourself. This mode disables deck and played tracking. It is never enabled automatically after a failed lookup.
 
 Windows targets Serato DJ Pro 4.x at `%LOCALAPPDATA%\Serato\Library\master.sqlite`. Use local or external drive-letter paths. Snapview matches volume-relative paths, filename and recorded file size. When Serato supplies no volume path, Snapview uses the scanned drive; identical copies on different drives can be indistinguishable. Duplicate catalog paths, stale sizes and missing files can stop handoff. Network shares and streaming tracks are unsupported for Serato integration.
 

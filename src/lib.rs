@@ -267,14 +267,16 @@ impl App {
             .insert(TextStyle::Button, FontId::proportional(14.));
         ctx.set_global_style(style);
         let cfg = config::load::<Config>(&config::global());
-        let watcher = serato::Watcher::spawn(ctx);
+        let error = cfg.as_ref().err().cloned();
+        let cfg = cfg.unwrap_or_default();
+        let watcher = serato::Watcher::spawn(ctx, &cfg);
         let (serato_sync_tx, serato_sync_rx) = mpsc::channel();
         // On unsupported platforms the watcher stub never sends.
         spawn_serato_sync_forwarder(watcher.subscribe(), serato_sync_rx);
         let mut app = Self {
-            error: cfg.as_ref().err().cloned(),
-            global_ok: cfg.is_ok(),
-            cfg: cfg.unwrap_or_default(),
+            global_ok: error.is_none(),
+            error,
+            cfg,
             lib: Default::default(),
             weights: Default::default(),
             graph: Default::default(),
@@ -461,7 +463,7 @@ impl App {
     fn follower_state(&self) -> remote::client::FollowerState {
         let (sel, active, played) = self.current_ids();
         remote::client::FollowerState {
-            serato: self.cfg.serato,
+            serato: serato::handoff_mode(&self.cfg),
             view: ViewState::from_app(&self.cfg, &self.weights),
             selected: sel,
             active,
@@ -1365,7 +1367,7 @@ impl eframe::App for App {
             && let Some(i) = self.selected
         {
             let path = self.lib.tracks[i].path.clone();
-            self.serato.request(Some(path), ctx);
+            self.serato.request(Some(path), &self.cfg, ctx);
         }
     }
 }

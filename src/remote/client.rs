@@ -24,7 +24,7 @@ pub struct DiscoveredRemote {
 
 #[derive(Clone, Debug)]
 pub struct FollowerState {
-    pub serato: bool,
+    pub serato: Option<crate::serato::Handoff>,
     pub view: ViewState,
     pub selected: Option<TrackId>,
     pub active: Option<TrackId>,
@@ -391,16 +391,16 @@ pub fn spawn_client(
                             // stays frontmost), so waiting for the next UI
                             // frame would stall the handoff.
                             if let Some(id) = sel
-                                && crate::serato::SUPPORTED
-                                && let Some(path) = stored
-                                    .as_ref()
-                                    .filter(|st| st.state.serato)
-                                    .and_then(|st| st.cover_map.get(&id).cloned())
+                                && let Some(st) = stored.as_ref()
+                                && let Some(mode) = st.state.serato
+                                && let Some(path) = st.cover_map.get(&id).cloned()
                             {
                                 let ev2 = ev_tx.clone();
                                 let ctx2 = ctx.clone();
-                                handoff =
-                                    Some(crate::serato::handoff_background(path, move |res| {
+                                handoff = Some(crate::serato::handoff_background(
+                                    path,
+                                    mode,
+                                    move |res| {
                                         if let Err(e) = res {
                                             emit(
                                                 &ev2,
@@ -410,7 +410,8 @@ pub fn spawn_client(
                                                 )),
                                             );
                                         }
-                                    }));
+                                    },
+                                ));
                             }
                             emit(&ev_tx, &ctx, ClientEvent::RemoteSelection(sel));
                         }
@@ -794,7 +795,10 @@ pub fn spawn_client(
                     );
                 }
                 ClientCmd::SyncState(state) => {
-                    if !state.serato {
+                    if stored
+                        .as_ref()
+                        .is_some_and(|s| s.state.serato != state.serato)
+                    {
                         drop(handoff.take());
                     }
                     if let Some(s) = &mut stored {

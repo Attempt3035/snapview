@@ -68,7 +68,7 @@ fn mp4_tempo(path: &Path) -> Option<String> {
         _ => None,
     }
 }
-fn track(path: &Path) -> Result<Track, String> {
+pub(crate) fn track(path: &Path) -> Result<Track, String> {
     use id3::TagLike;
     match lofty_track(path) {
         Err(e)

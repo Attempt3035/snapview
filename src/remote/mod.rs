@@ -585,7 +585,7 @@ mod tests {
 
     fn follower_state(active: Option<TrackId>) -> FollowerState {
         FollowerState {
-            serato: false,
+            serato: None,
             view: ViewState::from_app(&Config::default(), &Weights::default()),
             selected: None,
             active,
@@ -668,6 +668,23 @@ mod tests {
             }
         }
         assert!(saw_library, "server must receive the library snapshot");
+
+        // Cross several 500 ms socket polls and the first two-second heartbeat.
+        // Windows used to tear down the session on the first idle read.
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        while let Ok(event) =
+            client_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            assert!(
+                !matches!(
+                    event,
+                    ClientEvent::Reconnecting(_)
+                        | ClientEvent::Disconnected(_)
+                        | ClientEvent::Connected { .. }
+                ),
+                "idle session was interrupted"
+            );
+        }
 
         // Remote selection flows to the client.
         server_tx.send(ServerCmd::SetSelection(Some(id1))).unwrap();
@@ -813,7 +830,7 @@ mod extra_loopback_tests {
 
     fn follower_state() -> FollowerState {
         FollowerState {
-            serato: false,
+            serato: None,
             view: ViewState::from_app(&Config::default(), &Weights::default()),
             selected: None,
             active: None,

@@ -31,6 +31,8 @@ pub struct Config {
     pub fold: bool,
     pub separate_steps: u8,
     pub serato: bool,
+    #[cfg(target_os = "macos")]
+    pub serato_search_only: bool,
     pub hide_played: bool,
 }
 impl Default for Config {
@@ -43,6 +45,8 @@ impl Default for Config {
             fold: false,
             separate_steps: 3,
             serato: true,
+            #[cfg(target_os = "macos")]
+            serato_search_only: false,
             hide_played: false,
         }
     }

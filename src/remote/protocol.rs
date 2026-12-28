@@ -349,7 +349,9 @@ pub fn read_frame_max<R: Read>(
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 if got == 0 {
-                    return Err(e);
+                    // SO_RCVTIMEO reports TimedOut on Windows and WouldBlock
+                    // on Unix. Both are idle polls until the first header byte.
+                    return Err(io::ErrorKind::WouldBlock.into());
                 }
                 if start.elapsed() > frame_timeout {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "frame deadline"));
@@ -516,6 +518,29 @@ mod tests {
 mod extra_tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn idle_socket_timeouts_are_retryable_only_between_frames() {
+        use std::time::Duration;
+        struct Timeout(io::ErrorKind);
+        impl Read for Timeout {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let mut idle = Timeout(kind);
+            assert_eq!(
+                read_frame(&mut idle).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            for prefix in [&[0u8][..], &[0, 0, 0, 2, FRAME_CONTROL]] {
+                let mut stalled = prefix.chain(Timeout(kind));
+                let err = read_frame_max(&mut stalled, MAX_ANY_FRAME, Duration::ZERO).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            }
+        }
+    }
 
     #[test]
     fn snapshot_and_cover_frame_roundtrips() {

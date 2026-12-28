@@ -255,7 +255,7 @@ impl App {
                     .add_enabled_ui(!self.remote.is_serving(), |ui| {
                         ui.checkbox(&mut self.cfg.serato, "Send new track selections to Serato")
                     })
-                    .response
+                    .inner
                     .changed()
                 {
                     self.serato.clear();
@@ -263,11 +263,35 @@ impl App {
                     self.push_follower_state();
                 }
                 ui.label("Select a track, then switch to Serato’s All library within two minutes. Snapview searches once and leaves the search in place. Loading stays manual.");
-                ui.label("Snapview follows the latest track loaded onto a deck and marks tracks played in the current Serato session, sourced read-only from its library.");
+                #[cfg(target_os = "macos")]
+                if ui
+                    .add_enabled(
+                        !self.remote.is_serving(),
+                        Checkbox::new(
+                            &mut self.cfg.serato_search_only,
+                            "Search only (older Serato versions)",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.serato.clear();
+                    self.watcher.set_search_only(self.cfg.serato_search_only);
+                    self.save_config();
+                    self.push_follower_state();
+                }
+                ui.label("Verified mode uses Serato DJ Pro 4’s catalog for deck loads, played tracks and exact selection.");
+                #[cfg(target_os = "macos")]
+                if self.cfg.serato_search_only {
+                    ui.colored_label(WARNING, "Search only uses local tags. Choose the result yourself. Deck and played tracking are off.");
+                }
                 ui.label("Keep the library visible and close dialogs before switching. Always check the highlighted file before pressing Load.");
                 ui.separator();
-                #[cfg(target_os="macos")]
-                ui.label("On macOS 27.3 or later, allow Snapview Serato Bridge to access only Serato DJ Pro under Privacy & Security → System & App Protection Override → Choose Apps.");
+                #[cfg(target_os = "macos")]
+                if objc2::available!(macos = 27.3) {
+                    ui.label("Allow Snapview Serato Bridge to access only Serato DJ Pro under Privacy & Security → System & App Protection Override → Choose Apps.");
+                } else {
+                    ui.label("This macOS version grants general Accessibility access. Enable Snapview Serato Bridge in Privacy & Security → Accessibility (Big Sur: System Preferences → Security & Privacy → Privacy → Accessibility). The bridge sends keys only to Serato.");
+                }
                 #[cfg(windows)]
                 ui.label("Run both applications without administrator privileges. Release modifier keys and keep Serato in focus until the search is verified.");
                 ui.add_enabled_ui(self.cfg.serato && !self.remote.is_serving(), |ui| {
@@ -280,15 +304,18 @@ impl App {
                             })
                             .clicked()
                         {
-                            self.serato.request(None, &ctx);
+                            self.serato.request(None, &self.cfg, &ctx);
                         }
                         if ui
                             .add_enabled(self.selected.is_some(), Button::new("Resend selection"))
                             .clicked()
                             && let Some(i) = self.selected
                         {
-                            self.serato
-                                .request(Some(self.lib.tracks[i].path.clone()), &ctx);
+                            self.serato.request(
+                                Some(self.lib.tracks[i].path.clone()),
+                                &self.cfg,
+                                &ctx,
+                            );
                         }
                         if ui.button("Cancel queue").clicked() {
                             self.serato.clear();
