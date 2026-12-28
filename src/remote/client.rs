@@ -24,6 +24,7 @@ pub struct DiscoveredRemote {
 
 #[derive(Clone, Debug)]
 pub struct FollowerState {
+    pub live: Arc<Mutex<Option<PathBuf>>>,
     pub serato: Option<crate::serato::Handoff>,
     pub view: ViewState,
     pub selected: Option<TrackId>,
@@ -213,6 +214,7 @@ enum AttemptError {
 }
 
 struct AttemptSuccess {
+    lan_party: bool,
     remote_id: String,
     remote_name: String,
     token: Option<String>,
@@ -347,6 +349,7 @@ pub fn spawn_client(
     std::thread::spawn(move || {
         let mut stored: Option<Stored> = None;
         let mut writer: Option<mpsc::SyncSender<OutFrame>> = None;
+        let mut party: Option<Sender<Option<TrackId>>> = None;
         // Dropping this sender cancels a pending search, including waits for focus.
         let mut handoff = None;
         let mut generation: u64 = 0;
@@ -385,6 +388,9 @@ pub fn spawn_client(
                             drop(handoff.take());
                             if let Some(s) = &mut stored {
                                 s.state.selected = sel;
+                                if let Some(tx) = &party {
+                                    let _ = tx.send(sel);
+                                }
                             }
                             // Drive Serato from this worker thread right
                             // away: snapview may be unfocused/occluded (Serato
@@ -461,6 +467,7 @@ pub fn spawn_client(
                         }
                         drop(handoff.take());
                         writer = None;
+                        party = None;
                         cover_gen.fetch_add(1, Ordering::SeqCst);
                         let kicked = matches!(
                             reason.as_deref(),
@@ -563,6 +570,14 @@ pub fn spawn_client(
                                 st.snapshot = done.snapshot;
                             }
                             send_initial(st, writer.as_ref().unwrap());
+                            if success.lan_party {
+                                party = Some(crate::party::forward(
+                                    st.cover_map.clone(),
+                                    st.state.live.clone(),
+                                    st.state.selected,
+                                    writer.as_ref().unwrap().clone(),
+                                ));
+                            }
                             if st.state.view.prefs.art {
                                 spawn_cover_sync(
                                     writer.as_ref().unwrap().clone(),
@@ -724,6 +739,7 @@ pub fn spawn_client(
                 } => {
                     explicit = false;
                     // Drop any existing connection.
+                    party = None;
                     drop(handoff.take());
                     if let Some(w) = writer.take() {
                         let _ = w.send(OutFrame::Control(Message::Goodbye {
@@ -776,6 +792,7 @@ pub fn spawn_client(
                     );
                 }
                 ClientCmd::Disconnect => {
+                    party = None;
                     drop(handoff.take());
                     explicit = true;
                     cover_gen.fetch_add(1, Ordering::SeqCst);
@@ -915,12 +932,13 @@ fn attempt_connect(
         return Err(AttemptError::Transport("unexpected frame".into()));
     }
     let msg = decode_control(&body).map_err(|e| AttemptError::Transport(e.to_string()))?;
-    let (remote_id, remote_name, token) = match msg {
+    let (remote_id, remote_name, token, lan_party) = match msg {
         Message::AuthOk {
             remote_id,
             remote_name,
             token,
-        } => (remote_id, remote_name, token),
+            lan_party,
+        } => (remote_id, remote_name, token, lan_party),
         Message::AuthErr { code, message } => {
             if code == AuthErrorCode::NotPaired {
                 // The remote forgot this client (or rotated its token): drop
@@ -970,6 +988,7 @@ fn attempt_connect(
         ctx.clone(),
     );
     Ok(AttemptSuccess {
+        lan_party,
         remote_id,
         remote_name,
         token,

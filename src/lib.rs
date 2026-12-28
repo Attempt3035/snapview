@@ -141,6 +141,10 @@ fn run_with_options(mut options: eframe::NativeOptions, root: Option<PathBuf>) -
         .with_inner_size([1360., 860.])
         .with_min_inner_size([820., 520.]);
     options.renderer = eframe::Renderer::Wgpu;
+    #[cfg(target_os = "macos")]
+    if !objc2::available!(macos = 13.0) || std::env::var_os("SNAPVIEW_OPENGL").is_some() {
+        options.renderer = eframe::Renderer::Glow;
+    }
     #[cfg(target_os = "android")]
     let activity = options.android_app.clone().expect("NativeActivity");
     eframe::run_native(
@@ -291,7 +295,7 @@ impl App {
             lib: Default::default(),
             weights: Default::default(),
             graph: Default::default(),
-            art: art::Art::new(cc.wgpu_render_state.as_ref().unwrap(), ctx),
+            art: art::Art::new(cc.wgpu_render_state.as_ref(), ctx),
             scan: None,
             active: 0,
             played: Default::default(),
@@ -475,6 +479,7 @@ impl App {
     fn follower_state(&self) -> remote::client::FollowerState {
         let (sel, active, played) = self.current_ids();
         remote::client::FollowerState {
+            live: self.watcher.live.clone(),
             serato: serato::handoff_mode(&self.cfg),
             view: ViewState::from_app(&self.cfg, &self.weights),
             selected: sel,
@@ -548,6 +553,7 @@ impl App {
         }
     }
     fn stop_serving(&mut self) {
+        self.party = Default::default();
         #[cfg(target_os = "android")]
         {
             let _ = std::fs::remove_file(config::data_dir().join("serving.flag"));
@@ -630,12 +636,15 @@ impl App {
         let events = self.remote.poll();
         for ev in events {
             match ev {
+                RemoteEvent::Party(packet) => self.party.set_relay(packet),
                 RemoteEvent::Attached => {
+                    self.party.set_relay(None);
                     self.art.clear();
                     self.cover_asked.clear();
                     self.pending_ids = None;
                 }
                 RemoteEvent::Detached => {
+                    self.party.set_relay(None);
                     self.pending_ids = None;
                 }
                 RemoteEvent::CachedState { state } => {
@@ -1195,7 +1204,7 @@ impl App {
     }
 }
 impl eframe::App for App {
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, #[cfg(target_os = "macos")] _gl: Option<&eframe::glow::Context>) {
         self.party = Default::default();
         self.unfollow_serato_in_background();
         self.serato.clear();
@@ -1269,7 +1278,7 @@ impl eframe::App for App {
                         .collect();
                     self.lib = lib;
                     self.dirty = true;
-                    self.art = art::Art::new(frame.wgpu_render_state().unwrap(), ctx);
+                    self.art = art::Art::new(frame.wgpu_render_state(), ctx);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.error = Some("Scan failed".into());
@@ -1299,7 +1308,7 @@ impl eframe::App for App {
         }
         if !self.lib.tracks.is_empty() {
             self.footer(root);
-        } else if self.remote.is_local() {
+        } else if self.remote.is_local() || self.remote.serving_online() {
             self.party_sidebar(root);
         }
         CentralPanel::default()
@@ -1353,7 +1362,7 @@ impl eframe::App for App {
                         }
                     });
                 } else {
-                    self.canvas(ui, frame.wgpu_render_state().unwrap());
+                    self.canvas(ui, frame.wgpu_render_state());
                 }
             });
         if self.search.open && !self.selection_editable() {
@@ -1367,13 +1376,17 @@ impl eframe::App for App {
         }
         // Capture even the last click before switching to Serato (UI frames
         // may stop while this window is in the background).
-        self.party.update(
-            !cfg!(target_os = "android") && self.remote.is_local() && self.scan.is_none(),
-            &self.lib,
-            self.selected,
-            &self.watcher.live,
-            ctx,
-        );
+        if self.remote.serving_online() {
+            self.party.remote(ctx);
+        } else {
+            self.party.update(
+                !cfg!(target_os = "android") && self.remote.is_local() && self.scan.is_none(),
+                &self.lib,
+                self.selected,
+                &self.watcher.live,
+                ctx,
+            );
+        }
         // Hand off only on a new selection. Activation and Escape leave the
         // queue intact; it expires on its own or is replaced by the next pick.
         let selected_id = self

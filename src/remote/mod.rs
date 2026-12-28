@@ -47,6 +47,7 @@ pub struct FollowingUi {
 }
 
 pub enum RemoteEvent {
+    Party(Option<Vec<u8>>),
     ServerStarted,
     Attached,
     Detached,
@@ -416,6 +417,15 @@ impl RemoteController {
                         }
                         out.push(RemoteEvent::Attached);
                     }
+                    ServerEvent::Party { generation, packet } => {
+                        if self
+                            .serving
+                            .as_ref()
+                            .is_some_and(|s| s.connected && s.generation == generation)
+                        {
+                            out.push(RemoteEvent::Party(packet));
+                        }
+                    }
                     ServerEvent::Detached { generation } => {
                         if let Some(s) = &mut self.serving
                             && s.generation == generation
@@ -424,7 +434,9 @@ impl RemoteController {
                             s.active_client_id = None;
                             s.active_name = String::new();
                         }
-                        out.push(RemoteEvent::Detached);
+                        if generation == self.last_gen {
+                            out.push(RemoteEvent::Detached);
+                        }
                     }
                     ServerEvent::ClientStateAdopted {
                         generation,
@@ -585,6 +597,7 @@ mod tests {
 
     fn follower_state(active: Option<TrackId>) -> FollowerState {
         FollowerState {
+            live: Default::default(),
             serato: None,
             view: ViewState::from_app(&Config::default(), &Weights::default()),
             selected: None,
@@ -605,7 +618,20 @@ mod tests {
             _ => panic!("server did not start"),
         };
 
-        let (lib, id0, id1) = sample_library();
+        let (mut lib, id0, _) = sample_library();
+        // A tag-only fixture lets the real follower read metadata without audio.
+        use id3::TagLike;
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("selection.wav");
+        let mut tag = id3::Tag::new();
+        tag.set_title("Party test");
+        tag.set_text("TBPM", "128");
+        tag.set_text("TKEY", "8A");
+        tag.write_to(std::fs::File::create(&path).unwrap(), id3::Version::Id3v24)
+            .unwrap();
+        lib.tracks[1] = crate::library::track(&path).unwrap();
+        lib.rebuild_index();
+        let id1 = lib.tracks[1].id;
         let (client_tx, client_rx) = spawn_client(client_store.clone(), None);
 
         // Wrong code is rejected.
@@ -696,6 +722,26 @@ mod tests {
             }
         }
         assert!(saw_selection, "client must receive remote selection");
+        let mut shared = false;
+        while let Ok(ev) = server_rx.recv_timeout(Duration::from_secs(5)) {
+            if let ServerEvent::Party { packet, .. } = ev {
+                let packet = packet.expect("selection must be published");
+                assert!(crate::party::valid_relay(&packet));
+                assert!(String::from_utf8_lossy(&packet).contains("Party test"));
+                shared = true;
+                break;
+            }
+        }
+        assert!(shared, "remote must receive a LAN Party announcement");
+        server_tx.send(ServerCmd::SetSelection(None)).unwrap();
+        loop {
+            if let ServerEvent::Party { packet, .. } =
+                server_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                assert!(packet.is_none(), "clearing the selection must stop sharing");
+                break;
+            }
+        }
 
         // Follower Serato state flows to the server.
         client_tx
@@ -830,6 +876,7 @@ mod extra_loopback_tests {
 
     fn follower_state() -> FollowerState {
         FollowerState {
+            live: Default::default(),
             serato: None,
             view: ViewState::from_app(&Config::default(), &Weights::default()),
             selected: None,

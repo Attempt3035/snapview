@@ -16,13 +16,20 @@ enum Job {
     Jpeg(TrackId, Vec<u8>),
 }
 pub struct Art {
-    pipeline: wgpu::RenderPipeline,
-    format: wgpu::TextureFormat,
-    sampler: wgpu::Sampler,
-    cache: lru::LruCache<TrackId, Option<wgpu::BindGroup>>,
+    gpu: Option<Gpu>,
+    cache: lru::LruCache<TrackId, Option<Cover>>,
     pending: HashSet<TrackId>,
     tx: mpsc::SyncSender<Job>,
     rx: mpsc::Receiver<ResultImage>,
+}
+enum Cover {
+    Wgpu(wgpu::BindGroup),
+    Egui(TextureHandle, TextureHandle),
+}
+struct Gpu {
+    pipeline: wgpu::RenderPipeline,
+    format: wgpu::TextureFormat,
+    sampler: wgpu::Sampler,
 }
 struct Batch {
     pipeline: wgpu::RenderPipeline,
@@ -52,8 +59,8 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
         .into_raw()
         .into()
 }
-impl Art {
-    pub fn new(state: &RenderState, ctx: &Context) -> Self {
+impl Gpu {
+    fn new(state: &RenderState) -> Self {
         let pipeline = Self::build_pipeline(state);
         let format = state.target_format;
         let sampler = state.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -61,6 +68,15 @@ impl Art {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        Self {
+            pipeline,
+            format,
+            sampler,
+        }
+    }
+}
+impl Art {
+    pub fn new(state: Option<&RenderState>, ctx: &Context) -> Self {
         let (tx, jobs) = mpsc::sync_channel::<Job>(64);
         let jobs = Arc::new(Mutex::new(jobs));
         let (results, rx) = mpsc::channel();
@@ -85,11 +101,9 @@ impl Art {
             });
         }
         Self {
-            pipeline,
-            format,
-            sampler,
+            gpu: state.map(Gpu::new),
             cache: lru::LruCache::new(
-                std::num::NonZeroUsize::new(if cfg!(target_os = "android") {
+                std::num::NonZeroUsize::new(if cfg!(target_os = "android") || state.is_none() {
                     128
                 } else {
                     512
@@ -101,6 +115,8 @@ impl Art {
             rx,
         }
     }
+}
+impl Gpu {
     fn build_pipeline(state: &RenderState) -> wgpu::RenderPipeline {
         let device = &state.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -140,6 +156,8 @@ impl Art {
             cache: None,
         })
     }
+}
+impl Art {
     pub fn clear(&mut self) {
         self.cache.clear();
         self.pending.clear();
@@ -161,6 +179,8 @@ impl Art {
             self.pending.insert(id);
         }
     }
+}
+impl Gpu {
     fn upload(&self, state: &RenderState, rgba: &[u8]) -> wgpu::BindGroup {
         let texture = state.device.create_texture_with_data(
             &state.queue,
@@ -198,23 +218,43 @@ impl Art {
             ],
         })
     }
+}
+impl Art {
     pub fn draw(
         &mut self,
-        state: &RenderState,
+        state: Option<&RenderState>,
         painter: &Painter,
         rect: Rect,
         mut covers: Vec<(TrackId, Option<PathBuf>, Pos2, f32, f32, f32)>,
     ) {
         // Surface format can change across suspend/resume (notably Android);
         // the pipeline and cached textures are format-specific.
-        if state.target_format != self.format {
-            self.pipeline = Self::build_pipeline(state);
-            self.format = state.target_format;
+        if self.gpu.as_ref().map(|g| g.format) != state.map(|s| s.target_format) {
+            self.gpu = state.map(Gpu::new);
             self.cache.clear();
         }
         while let Ok((id, data)) = self.rx.try_recv() {
             self.pending.remove(&id);
-            let bind = data.map(|pixels| self.upload(state, &pixels));
+            let bind = data.map(|mut pixels| {
+                if let (Some(gpu), Some(state)) = (&self.gpu, state) {
+                    return Cover::Wgpu(gpu.upload(state, &pixels));
+                }
+                let texture = |p: &[u8]| {
+                    painter.ctx().load_texture(
+                        "cover",
+                        ColorImage::from_rgba_unmultiplied([256, 256], p),
+                        Default::default(),
+                    )
+                };
+                let color = texture(&pixels);
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    let gray =
+                        ((54 * u16::from(px[0]) + 183 * u16::from(px[1]) + 19 * u16::from(px[2]))
+                            >> 8) as u8;
+                    px[..3].fill(gray);
+                }
+                Cover::Egui(color, texture(&pixels))
+            });
             self.cache.put(id, bind);
         }
         covers.sort_by(|a, b| {
@@ -225,7 +265,29 @@ impl Art {
         let mut bytes = Vec::new();
         for (id, path, p, radius, sat, opacity) in covers {
             if let Some(entry) = self.cache.get(&id) {
-                if let Some(b) = entry {
+                if let Some(Cover::Egui(color, gray)) = entry {
+                    let rect = Rect::from_center_size(p, Vec2::splat(radius * 2.));
+                    let paint = |texture: &TextureHandle, alpha: f32| {
+                        if alpha > 0. {
+                            painter.add(
+                                epaint::RectShape::filled(
+                                    rect,
+                                    255,
+                                    Color32::WHITE.gamma_multiply(alpha),
+                                )
+                                .with_texture(
+                                    texture.id(),
+                                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                ),
+                            );
+                        }
+                    };
+                    let top = opacity * sat;
+                    if top < 1. {
+                        paint(gray, (opacity - top) / (1. - top));
+                    }
+                    paint(color, top);
+                } else if let Some(Cover::Wgpu(b)) = entry {
                     let xy = (p - rect.center()) * 2. / rect.size();
                     let r = Vec2::splat(radius) * 2. / rect.size();
                     for v in [xy.x, xy.y, r.x, r.y, sat, opacity] {
@@ -243,6 +305,9 @@ impl Art {
         if bindings.is_empty() {
             return;
         }
+        let (Some(state), Some(gpu)) = (state, &self.gpu) else {
+            return;
+        };
         let buffer = state
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -253,10 +318,34 @@ impl Art {
         painter.add(Callback::new_paint_callback(
             rect,
             Batch {
-                pipeline: self.pipeline.clone(),
+                pipeline: gpu.pipeline.clone(),
                 buffer,
                 bindings,
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_without_wgpu_use_color_and_grayscale_textures() {
+        let ctx = Context::default();
+        let mut art = Art::new(None, &ctx);
+        let id = TrackId([1; 16]);
+        let (tx, rx) = mpsc::channel();
+        art.rx = rx;
+        tx.send((id, Some(vec![255; 256 * 256 * 4]))).unwrap();
+        let painter = ctx.layer_painter(LayerId::background());
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(80.));
+        art.draw(
+            None,
+            &painter,
+            rect,
+            vec![(id, None, rect.center(), 20., 0.5, 1.)],
+        );
+        assert!(matches!(art.cache.peek(&id), Some(Some(Cover::Egui(_, _)))));
     }
 }

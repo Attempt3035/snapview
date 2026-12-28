@@ -260,6 +260,11 @@ pub enum Message {
         remote_id: String,
         remote_name: String,
         token: Option<String>,
+        #[serde(default)]
+        lan_party: bool,
+    },
+    Party {
+        packet: Option<Vec<u8>>,
     },
     AuthErr {
         code: AuthErrorCode,

@@ -64,6 +64,10 @@ pub enum ServerEvent {
     Detached {
         generation: u64,
     },
+    Party {
+        generation: u64,
+        packet: Option<Vec<u8>>,
+    },
     ClientStateAdopted {
         generation: u64,
         view: ViewState,
@@ -776,6 +780,7 @@ fn handle_connection(
             (sh.identity.remote_id.clone(), sh.identity.name.clone())
         };
         let ok = Message::AuthOk {
+            lan_party: true,
             remote_id,
             remote_name,
             token: auth_token,
@@ -913,6 +918,11 @@ fn handle_connection(
                                     played,
                                 },
                             );
+                        }
+                        Message::Party { packet } => {
+                            if packet.as_deref().is_none_or(crate::party::valid_relay) {
+                                emit(&ev, &ctx, ServerEvent::Party { generation, packet });
+                            }
                         }
                         Message::Ping => {
                             let _ = writer_tx.send(OutFrame::Control(Message::Pong));

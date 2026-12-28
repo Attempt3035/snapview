@@ -36,6 +36,7 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 jni = "0.22.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow"] }
 objc2-app-kit = {version="0.3.2",default-features=false,features=["std","NSRunningApplication","NSWorkspace","libc"]}
 objc2 = "0.6.5"
 tempfile = "3.27.0"

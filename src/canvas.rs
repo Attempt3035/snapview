@@ -222,7 +222,7 @@ impl App {
             });
     }
 
-    pub fn canvas(&mut self, ui: &mut Ui, state: &RenderState) {
+    pub fn canvas(&mut self, ui: &mut Ui, state: Option<&RenderState>) {
         let editable = self.selection_editable();
         let full = ui.max_rect();
         let peers = self.party.peers();

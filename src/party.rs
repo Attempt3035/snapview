@@ -1,5 +1,6 @@
 //! Local desktop peers broadcast only a session ID. Track replies are small
 //! unicast datagrams; a missed update is repaired by the next discovery poll.
+use crate::remote::protocol::{Message, OutFrame, TrackId};
 use crate::{library, music::Key, remote::protocol::hostname_or};
 use eframe::egui::{ColorImage, Context, TextureHandle};
 use image::{ImageFormat, ImageReader, codecs::jpeg::JpegEncoder, imageops};
@@ -41,12 +42,61 @@ pub struct Peer {
 
 type Peers = Arc<Mutex<BTreeMap<u64, Peer>>>;
 type Live = Arc<Mutex<Option<PathBuf>>>;
+type Relay = Arc<Mutex<Option<Vec<u8>>>>;
 
 #[derive(Default)]
 struct Sources {
+    relay: Option<Relay>,
     paths: HashSet<PathBuf>,
     live: Live,
     selection: Live,
+}
+
+// The follower owns the files and the live watcher. Only the remote opens
+// a LAN socket. Dropping the selection sender ends this connection's worker.
+pub fn forward(
+    tracks: Arc<HashMap<TrackId, PathBuf>>,
+    live: Live,
+    selected: Option<TrackId>,
+    writer: mpsc::SyncSender<OutFrame>,
+) -> mpsc::Sender<Option<TrackId>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let sources = Sources {
+            paths: tracks.values().cloned().collect(),
+            live,
+            ..Default::default()
+        };
+        let mut selection = selected;
+        let mut previous = None;
+        loop {
+            *sources.selection.lock().unwrap() = selection.and_then(|id| tracks.get(&id).cloned());
+            let current = sources.current();
+            if current != previous {
+                let packet = current
+                    .as_ref()
+                    .and_then(|(path, selected)| announcement(0, path, *selected));
+                let retry = current.is_some() && packet.is_none();
+                if writer
+                    .send(OutFrame::Control(Message::Party { packet }))
+                    .is_err()
+                {
+                    break;
+                }
+                previous = if retry { None } else { current };
+            }
+            match rx.recv_timeout(PERIOD) {
+                Ok(id) => selection = rx.try_iter().last().unwrap_or(id),
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    tx
+}
+
+pub fn valid_relay(packet: &[u8]) -> bool {
+    packet.len() <= MAX_PACKET && packet.starts_with(&hello(0)) && decode(packet).is_some()
 }
 
 impl Sources {
@@ -70,6 +120,7 @@ impl Sources {
 
 #[derive(Default)]
 pub struct Party {
+    relay: Relay,
     stop: Option<mpsc::Sender<()>>,
     peers: Peers,
     selection: Live,
@@ -77,6 +128,21 @@ pub struct Party {
 }
 
 impl Party {
+    pub fn set_relay(&self, packet: Option<Vec<u8>>) {
+        *self.relay.lock().unwrap() = packet;
+    }
+
+    pub fn remote(&mut self, ctx: &Context) {
+        if self.stop.is_none() {
+            self.start(
+                Sources {
+                    relay: Some(self.relay.clone()),
+                    ..Default::default()
+                },
+                ctx,
+            );
+        }
+    }
     pub fn update(
         &mut self,
         local: bool,
@@ -101,14 +167,19 @@ impl Party {
         if self.stop.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.stop = Some(tx);
         // The worker follows deck changes even while the window is occluded.
         let sources = Sources {
+            relay: None,
             paths: lib.tracks.iter().map(|t| t.path.clone()).collect(),
             live: live.clone(),
             selection: self.selection.clone(),
         };
+        self.start(sources, ctx);
+    }
+
+    fn start(&mut self, sources: Sources, ctx: &Context) {
+        let (tx, rx) = mpsc::channel();
+        self.stop = Some(tx);
         let (peers, status, ctx) = (self.peers.clone(), self.status.clone(), ctx.clone());
         std::thread::spawn(move || {
             while rx.try_recv() == Err(mpsc::TryRecvError::Empty) {
@@ -264,12 +335,19 @@ fn run(
     while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
         if Instant::now() >= next {
             next = Instant::now() + PERIOD;
-            let active = sources.current();
-            if current != active || (active.is_some() && reply.is_none()) {
-                current = active;
-                reply = current
-                    .as_ref()
-                    .and_then(|(p, selected)| announcement(me, p, *selected));
+            if let Some(relay) = &sources.relay {
+                reply = relay.lock().unwrap().clone();
+                if let Some(bytes) = &mut reply {
+                    bytes[4..12].copy_from_slice(&me.to_be_bytes());
+                }
+            } else {
+                let active = sources.current();
+                if current != active || (active.is_some() && reply.is_none()) {
+                    current = active;
+                    reply = current
+                        .as_ref()
+                        .and_then(|(p, selected)| announcement(me, p, *selected));
+                }
             }
             nets = networks();
             let mut broadcast = false;
@@ -281,7 +359,8 @@ fn run(
             sent.retain(|_, at| at.elapsed() < TTL);
             discovered.retain(|_, at| at.elapsed() < TTL);
             let sharing = match (&current, &reply) {
-                (None, _) => "Listening · select a track to share",
+                (None, Some(_)) => "Sharing paired track",
+                (None, None) => "Listening · select a track to share",
                 (Some(_), None) => "Unable to read track",
                 (Some((_, true)), _) => "Sharing selection",
                 (Some((_, false)), _) => "Sharing Serato deck",
@@ -401,6 +480,16 @@ mod tests {
             bpm: 125.5,
             selected: false,
         }
+    }
+
+    #[test]
+    fn relay_requires_a_bounded_song_with_placeholder_identity() {
+        let mut packet = encode(0, 123, &song(), None).unwrap();
+        assert!(valid_relay(&packet));
+        assert!(!valid_relay(&hello(0)));
+        assert!(!valid_relay(&encode(1, 123, &song(), None).unwrap()));
+        packet.resize(MAX_PACKET + 1, 0);
+        assert!(!valid_relay(&packet));
     }
 
     #[test]

@@ -369,6 +369,11 @@ impl App {
                 generation: 0,
             });
             ui.strong("Remote is on");
+            if self.remote.serving_online() {
+                ui.strong("LAN Party");
+                ui.label(self.party.status());
+                ui.separator();
+            }
             if serving.connected {
                 ui.label(format!(
                     "{} is connected and following this screen.",

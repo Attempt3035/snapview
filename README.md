@@ -60,11 +60,15 @@ Windows targets Serato DJ Pro 4.x at `%LOCALAPPDATA%\Serato\Library\master.sqlit
 
 Keep Serato's main library in front, with no dialogs open, and release modifier keys. Windows `SendInput` sends Ctrl+F, Ctrl+A and Unicode text, then Enter after checking the visible result. It leaves the clipboard alone. Windows routes input to the foreground window; focus is checked before each batch but switching apps during input can still misdirect keys. Always check the highlighted file before loading. Disable **Send new track selections to Serato** for monitoring only, including in follower mode.
 
+**Graphics on older Macs:** Snapview uses OpenGL on macOS 11 and 12 to avoid Metal device initialization failures. On newer macOS, set `SNAPVIEW_OPENGL=1` to select the same renderer.
+
 ## LAN Party
 
 Desktop instances in local mode automatically discover each other on UDP **47823**. There's no join code. The fixed **LAN PARTY** column appears on the left when another DJ shares a track. Each bubble uses the same key color and signed compatibility row as your tracks. The device name, title, BPM and key are shown beside it. Hover for the artist and exact step count. Scroll a crowded row horizontally to see additional DJs. With an empty library, the sidebar lists shared tracks without relative key rows. Peers disappear after about six seconds without an update.
 
-Snapview shares the newest open deck entry from the current Serato DJ Pro 4 history session if the file is in the scanned library. This is a deck-load signal, not a measurement of audible output. The BPM comes from the file's tags. **When there is no matching open deck, your manual selection is shared automatically** and labeled “Selected”. Press Esc to clear it. Snapview never shares a randomly centered track. Check **Settings → Remote → LAN Party** for the sharing state and number of devices discovered, including devices with no song to share. Android, remote screens and computers in follower mode don't participate.
+Snapview shares the newest open deck entry from the current Serato DJ Pro 4 history session if the file is in the scanned library. This is a deck-load signal, not a measurement of audible output. The BPM comes from the file's tags. **When there is no matching open deck, your manual selection is shared automatically** and labeled “Selected”. Press Esc to clear it. Snapview never shares a randomly centered track. Check **Settings → Remote → LAN Party** for the sharing state and number of devices discovered, including devices with no song to share.
+
+**Paired devices:** The connected remote screen (including Android) displays other DJs and broadcasts the pair's track under the library computer's name. The library computer forwards the deck or selection and artwork over the paired connection and stays off LAN Party itself. Update both devices to enable sharing. An offline remote never publishes its cached library.
 
 **Use trusted networks.** Discovery broadcasts a temporary ID on directly connected IPv4 subnets. Snapview replies to discovery requests with the computer name, title, artist, key, BPM and a small artwork thumbnail in plaintext. There's no authentication. Audio, file paths and the rest of your library aren't sent. Allow UDP 47823 through the firewall on private networks; Wi-Fi client isolation can block discovery.
 
