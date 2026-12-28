@@ -24,6 +24,7 @@ pub struct DiscoveredRemote {
 
 #[derive(Clone, Debug)]
 pub struct FollowerState {
+    pub serato: bool,
     pub view: ViewState,
     pub selected: Option<TrackId>,
     pub active: Option<TrackId>,
@@ -346,6 +347,8 @@ pub fn spawn_client(
     std::thread::spawn(move || {
         let mut stored: Option<Stored> = None;
         let mut writer: Option<mpsc::SyncSender<OutFrame>> = None;
+        // Dropping this sender cancels a pending search, including waits for focus.
+        let mut handoff = None;
         let mut generation: u64 = 0;
         let mut reconnect_at: Option<Instant> = None;
         let mut backoff = Duration::from_secs(1);
@@ -379,6 +382,7 @@ pub fn spawn_client(
                     }
                     ReaderIn::Selection(sel, conn_gen) => {
                         if conn_gen == generation && writer.is_some() {
+                            drop(handoff.take());
                             if let Some(s) = &mut stored {
                                 s.state.selected = sel;
                             }
@@ -390,21 +394,23 @@ pub fn spawn_client(
                                 && crate::serato::SUPPORTED
                                 && let Some(path) = stored
                                     .as_ref()
+                                    .filter(|st| st.state.serato)
                                     .and_then(|st| st.cover_map.get(&id).cloned())
                             {
                                 let ev2 = ev_tx.clone();
                                 let ctx2 = ctx.clone();
-                                crate::serato::handoff_background(path, move |res| {
-                                    if let Err(e) = res {
-                                        emit(
-                                            &ev2,
-                                            &ctx2,
-                                            ClientEvent::Notice(format!(
-                                                "Serato handoff failed: {e}"
-                                            )),
-                                        );
-                                    }
-                                });
+                                handoff =
+                                    Some(crate::serato::handoff_background(path, move |res| {
+                                        if let Err(e) = res {
+                                            emit(
+                                                &ev2,
+                                                &ctx2,
+                                                ClientEvent::Notice(format!(
+                                                    "Serato handoff failed: {e}"
+                                                )),
+                                            );
+                                        }
+                                    }));
                             }
                             emit(&ev_tx, &ctx, ClientEvent::RemoteSelection(sel));
                         }
@@ -452,6 +458,7 @@ pub fn spawn_client(
                         if conn_gen != generation || writer.is_none() {
                             continue;
                         }
+                        drop(handoff.take());
                         writer = None;
                         cover_gen.fetch_add(1, Ordering::SeqCst);
                         let kicked = matches!(
@@ -716,6 +723,7 @@ pub fn spawn_client(
                 } => {
                     explicit = false;
                     // Drop any existing connection.
+                    drop(handoff.take());
                     if let Some(w) = writer.take() {
                         let _ = w.send(OutFrame::Control(Message::Goodbye {
                             reason: "replaced".into(),
@@ -767,6 +775,7 @@ pub fn spawn_client(
                     );
                 }
                 ClientCmd::Disconnect => {
+                    drop(handoff.take());
                     explicit = true;
                     cover_gen.fetch_add(1, Ordering::SeqCst);
                     if let Some(w) = writer.take() {
@@ -785,6 +794,9 @@ pub fn spawn_client(
                     );
                 }
                 ClientCmd::SyncState(state) => {
+                    if !state.serato {
+                        drop(handoff.take());
+                    }
                     if let Some(s) = &mut stored {
                         s.state = state.clone();
                     }

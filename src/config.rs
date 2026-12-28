@@ -110,6 +110,7 @@ pub fn save(path: &Path, value: &impl Serialize) -> Result<(), String> {
         let mut f = fs::File::create_new(&tmp)?;
         f.write_all(data.as_bytes())?;
         f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, path)
     };
     write().map_err(|e| {

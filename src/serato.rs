@@ -1,21 +1,15 @@
-//! Serato integration is macOS-only (it drives Serato DJ Pro via a bundled
-//! Swift bridge). Other platforms get a no-op stub with the same API so the
-//! rest of the app (including remote mode) compiles and runs without it.
-#[cfg(not(target_os = "macos"))]
-use eframe::egui::Context;
-#[cfg(not(target_os = "macos"))]
-use std::collections::HashSet;
-#[cfg(not(target_os = "macos"))]
-use std::path::PathBuf;
+//! Desktop Serato integration, with a no-op backend for Linux and Android.
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+#[cfg(any(target_os = "macos", windows))]
+mod desktop;
+#[cfg(any(target_os = "macos", windows))]
+pub use desktop::{Integration, Snapshot, Watcher, handoff_background};
 
-#[cfg(target_os = "macos")]
-pub use crate::serato_macos::{Integration, Snapshot, Watcher, handoff_background};
-
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod stub {
-    use super::*;
+    use eframe::egui::Context;
+    use std::{collections::HashSet, path::PathBuf};
 
     pub type Outcome = Result<&'static str, String>;
 
@@ -28,7 +22,7 @@ mod stub {
             self.status = None;
         }
         pub fn request(&mut self, _path: Option<PathBuf>, _ctx: &Context) {
-            self.status = Some(Err("Serato integration is available on macOS only".into()));
+            self.status = Some(Err("Serato integration requires macOS or Windows".into()));
         }
         pub fn refresh(&mut self) {}
     }
@@ -36,8 +30,9 @@ mod stub {
     pub fn handoff_background(
         _path: PathBuf,
         done: impl FnOnce(Result<&'static str, String>) + Send + 'static,
-    ) {
-        done(Err("Serato integration is available on macOS only".into()));
+    ) -> std::sync::mpsc::Sender<()> {
+        done(Err("Serato integration requires macOS or Windows".into()));
+        std::sync::mpsc::channel().0
     }
 
     #[derive(Clone, Default, PartialEq)]
@@ -70,5 +65,5 @@ mod stub {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub use stub::{Integration, Snapshot, Watcher, handoff_background};

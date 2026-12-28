@@ -1,0 +1,17 @@
+name: Windows
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - run: cargo +1.100.1 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.100.1 test --locked
+      - run: cargo +1.100.1 build --locked --release --bin snapview
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapview-windows-x64
+          path: target/release/snapview.exe

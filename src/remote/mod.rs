@@ -585,6 +585,7 @@ mod tests {
 
     fn follower_state(active: Option<TrackId>) -> FollowerState {
         FollowerState {
+            serato: false,
             view: ViewState::from_app(&Config::default(), &Weights::default()),
             selected: None,
             active,
@@ -812,6 +813,7 @@ mod extra_loopback_tests {
 
     fn follower_state() -> FollowerState {
         FollowerState {
+            serato: false,
             view: ViewState::from_app(&Config::default(), &Weights::default()),
             selected: None,
             active: None,

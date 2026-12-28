@@ -1,4 +1,5 @@
 /target
+/master.sqlite*
 .DS_Store
 # Android signing material (never commit; updates break without it)
 *.keystore

@@ -1,10 +1,10 @@
 # snapview
 
-A native track browser for DJs that runs on macOS and Linux. It reads existing tags, with no audio analysis, playback or deck integration. On macOS it can also hand selections off to Serato DJ Pro (see below); that integration is macOS-only.
+A native track browser for DJs on Windows, macOS and Linux. It reads existing tags without analysing or playing audio. Windows and macOS can follow deck loads and hand selections off to Serato DJ Pro. Loading stays manual.
 
 ## Run
 
-Use [mise](https://mise.jdx.dev/) for the Rust toolchain pinned in `.config/mise.toml`.
+Use [mise](https://mise.jdx.dev/) for the Rust toolchain pinned in `.config/mise.toml`. The project requests only Rust on Linux and Windows. Windows also requires [C++ Build Tools](#building-on-windows).
 
 ```sh
 mise install
@@ -21,9 +21,9 @@ Omit the folder to reopen the last library or choose a new one. The scan include
 | Select | Click a track or choose a search result |
 | Activate | Automatic — load the track onto a deck in Serato |
 | Recenter | Space |
-| Search | ⌘F (Ctrl+F on Linux), then arrows and Return |
-| Rescan | ⌘R (Ctrl+R on Linux) |
-| Settings | ⌘, (Ctrl+, on Linux) |
+| Search | ⌘F (Ctrl+F on Windows/Linux), then arrows and Return |
+| Rescan | ⌘R (Ctrl+R on Windows/Linux) |
+| Settings | ⌘, (Ctrl+, on Windows/Linux) |
 | Dismiss or deselect | Esc |
 
 Each column represents a rounded BPM. Gaps show the count of skipped tempos. The blue pulse marks the active track; white marks a selection. Hover for the key, original BPM and genres. Activation follows the latest deck load in Serato; there is no manual activate control. Tracks played in the current Serato session show monochrome artwork with italic labels, and **Settings → Appearance → Hide played tracks** removes them from view entirely (the loaded track always stays visible). Plays are sourced live from Serato's session history, so mid-session launches already reflect everything played tonight.
@@ -48,9 +48,14 @@ Requirements:
 
 - Serato DJ Pro with your music in its library (files must be imported and not missing).
 - macOS 27.3 or later: allow **Snapview Serato Bridge** to access only **Serato DJ Pro** under Privacy & Security → System & App Protection Override → Choose Apps. Use Settings → Serato → Request access.
-- Xcode command line tools to build the bundled bridge helper.
+- macOS builds require Xcode command line tools for the bundled bridge helper.
+- Windows: run both apps normally, without administrator privileges. Use **Settings → Serato → Check connection** to check the main window and catalog. This check sends no keys.
 
-Serato's catalog is opened read-only to resolve and verify file paths, follow deck loads and read the current session's played tracks. Serato's own files are never written.
+Serato's catalog is opened read-only to resolve and verify file paths, follow deck loads and read the current session's played tracks. Snapview does not edit Serato's database.
+
+Windows targets Serato DJ Pro 4.x at `%LOCALAPPDATA%\Serato\Library\master.sqlite`. Use local or external drive-letter paths. Snapview matches volume-relative paths, filename and recorded file size. When Serato supplies no volume path, Snapview uses the scanned drive; identical copies on different drives can be indistinguishable. Duplicate catalog paths, stale sizes and missing files can stop handoff. Network shares and streaming tracks are unsupported for Serato integration.
+
+Keep Serato's main library in front, with no dialogs open, and release modifier keys. Windows `SendInput` sends Ctrl+F, Ctrl+A and Unicode text, then Enter after checking the visible result. It leaves the clipboard alone. Windows routes input to the foreground window; focus is checked before each batch but switching apps during input can still misdirect keys. Always check the highlighted file before loading. Disable **Send new track selections to Serato** for monitoring only, including in follower mode.
 
 ## Remote mode (LAN)
 
@@ -67,14 +72,14 @@ Notes:
 
 - Discovery uses UDP port 47821 and the remote listens on TCP port 47822 (falling back to an ephemeral port if 47822 is already taken; the actual port is always advertised over discovery and shown in the Remote tab, and stays stable across normal remote restarts so saved pairings reconnect). Allow UDP 47821 and TCP 47822 through your firewall, and make sure both machines are on the same network (or use the manual `IP:port` field shown in the remote's Remote tab when broadcast discovery is blocked).
 - Traffic is **plaintext** on the LAN, protected only by the pairing code/token. Pair only on networks you trust. No audio files or absolute file paths are transferred — metadata, thumbnails and display labels only.
-- Caches live in snapview's data directory (`remote/clients/<id>/…` on the remote, `client/…` for saved pairings on the follower). Token files are written owner-only.
+- Caches live in snapview's data directory (`remote/clients/<id>/…` on the remote, `client/…` for saved pairings on the follower). Token files use owner-only permissions on Unix and inherited profile permissions on Windows.
 - On Linux there is no Serato tab: a Linux instance is best used as the remote. A Linux follower works too, minus Serato handoff/watcher features.
 
 ## Android (remote-only APK)
 
 The Android build is a **remote screen only**: it has no local library and no Serato. Run it on a phone/tablet, choose Settings → Remote → **Use as remote**, and pair the computer that holds your music and Serato (it then drives selection/view settings exactly like the desktop remote). Package name is `com.example.snapview`; min SDK 26, arm64-v8a.
 
-Toolchain is managed by mise (`.config/mise.toml`): Temurin JDK, the Android SDK/NDK via the vfox android-sdk plugin (components install into the mise tool directory via the postinstall hook), and `cargo-apk`. One-time setup:
+On macOS, `.config/mise.toml` also provides Temurin JDK, the Android SDK/NDK via the vfox android-sdk plugin (components install into the mise tool directory via the postinstall hook), and `cargo-apk`. One-time setup:
 
 ```sh
 mise install
@@ -102,9 +107,24 @@ mise run android-install    # adb install -r (arm64 device/emulator must be conn
 
 Or sideload the APK copy to the device and open it (allow installs from unknown sources for your file manager). Notes: discovery uses the same UDP 47821 broadcast as desktop — if your Wi-Fi/client isolation blocks it, use manual `IP:47822` on the follower. The window is landscape and the screen is kept on while the app is visible; serving resumes automatically after relaunch once you've started it. NativeActivity text entry is basic: the pairing code is entered on the follower, and on-device text fields (search/genre filter) depend on the keyboard delivering key events — tap-based selection always works.
 
+## Building on Windows
+
+Install Rust via rustup (x64 MSVC) and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. Use PowerShell from the repo root. Cargo bundles SQLite; no Android SDK, mise or Swift tools are needed.
+
+```powershell
+rustup toolchain install 1.100.1-x86_64-pc-windows-msvc
+cargo +1.100.1-x86_64-pc-windows-msvc test --locked
+cargo +1.100.1-x86_64-pc-windows-msvc build --locked --release --bin snapview
+.\target\release\snapview.exe
+```
+
+Choose a folder or pass it as an argument, e.g. `.\target\release\snapview.exe "D:\DJ Music"`. Settings are in `%APPDATA%\snapview\config\settings.toml`, caches and pairings in `%APPDATA%\snapview\data`. For LAN mode allow Snapview through Windows Firewall on trusted private networks.
+
+**First live test:** Before a performance, use a local track imported into Serato. Check the connection, select the track in Snapview, switch to Serato, and verify the highlighted row. Load it manually and confirm Snapview follows it and updates played status when Serato marks it played. Try a duplicate title and a rapid selection change. With a paired remote, keep Serato foreground and repeat. A copied catalog in the repository is never used at runtime.
+
 ## Building on Linux
 
-Use the same commands as above. You need a Rust toolchain (via mise or rustup) plus the usual GUI libraries for X11/Wayland and Vulkan/GL (e.g. `libx11-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libvulkan-dev` on Debian/Ubuntu). Serato support is compiled only on macOS, so no Xcode tooling is required on Linux.
+Use the commands under Run. You need a Rust toolchain (via mise or rustup) plus the usual GUI libraries for X11/Wayland and Vulkan/GL (e.g. `libx11-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libvulkan-dev` on Debian/Ubuntu). Linux builds omit Serato support.
 
 ## Checks
 

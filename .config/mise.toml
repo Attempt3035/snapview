@@ -1,23 +1,22 @@
-#* Backend Priority Order: Core, Aqua, Github, Package Manager (cargo, npm, pipx)
-
 [env]
 ANDROID_BUILD_TOOLS = "36.0.0"
 ANDROID_COMPILE_SDK = "36"
 ANDROID_NDK_VERSION = "29.0.14206865"
 # Bump together with the vfox-android-sdk tool version below. ANDROID_COMPILE_SDK mirrors target_sdk_version in Cargo.toml.
-ANDROID_NDK_ROOT = "{{env.HOME}}/.local/share/mise/installs/vfox-mise-plugins-vfox-android-sdk/23.0/ndk/{{env.ANDROID_NDK_VERSION}}"
+ANDROID_NDK_ROOT = "{% if os() == 'macos' %}{{env.HOME}}/.local/share/mise/installs/vfox-mise-plugins-vfox-android-sdk/23.0/ndk/{{env.ANDROID_NDK_VERSION}}{% else %}{{env.ANDROID_NDK_ROOT | default(value='')}}{% endif %}"
 
 [tools]
-#* Main
 "core:rust" = "1.100.1"
-"core:java" = "temurin-25.0.5.1+2.0.LTS"       # Used for Android builds
-"vfox:mise-plugins/vfox-android-sdk" = "23.0"  # Used for aquiring android sdk tools, which install the sdk using the mise postinstall script
-"cargo:cargo-apk" = "0.10.0"                   # Builds the sideloadable APK (NativeActivity)
+# Android builds are hosted on macOS only.
+"core:java" = { version = "temurin-25.0.5.1+2.0.LTS", os = ["macos"] }
+"vfox:mise-plugins/vfox-android-sdk" = { version = "23.0", os = ["macos"] }
+"cargo:cargo-apk" = { version = "0.10.0", os = ["macos"] }
 
-[hooks]
-postinstall = """
+[hooks.postinstall]
+run_windows = "exit 0"
+run = """
 #!/usr/bin/env bash
-#* Installs required Android SDK components. Uses various envs set earlier in this file
+[ "$(uname -s)" = Darwin ] || exit 0
 set -e
 
 SDK_ROOT="${ANDROID_HOME:-$HOME/.local/share/mise/installs/vfox-mise-plugins-vfox-android-sdk/23.0}"

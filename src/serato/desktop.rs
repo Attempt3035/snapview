@@ -1,11 +1,17 @@
 //! One-shot handoff to Serato's All search. No commands to load or play.
 use eframe::egui::Context;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSWorkspace;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::frontmost;
+#[cfg(any(windows, test))]
+mod windows_paths;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender},
@@ -13,7 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
 const BRIDGE: &str = env!("SERATO_BRIDGE");
+#[cfg(target_os = "macos")]
 const SERATO: &str = "com.serato.seratodj";
 type Outcome = Result<&'static str, String>;
 
@@ -46,7 +54,13 @@ impl Integration {
             let result = if let Some(path) = path {
                 select(&path, &stop, |msg| update(Ok(msg)))
             } else {
-                bridge(&["authorize"]).map(|_| "Authorized")
+                #[cfg(target_os = "macos")]
+                let result = bridge(&["authorize"]).map(|_| "Authorized");
+                #[cfg(windows)]
+                let result = windows::find()
+                    .and_then(|_| read_status(None))
+                    .map(|_| "Serato running · catalog readable");
+                result
             };
             update(result);
         });
@@ -65,18 +79,27 @@ impl Integration {
 /// involvement, so it works while snapview itself is not focused (e.g. a
 /// remote-driven selection arriving while Serato stays frontmost). The
 /// outcome is reported through `done`.
-pub fn handoff_background(path: PathBuf, done: impl FnOnce(Outcome) + Send + 'static) {
+pub fn handoff_background(
+    path: PathBuf,
+    done: impl FnOnce(Outcome) + Send + 'static,
+) -> Sender<()> {
+    let (cancel, stop) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let (cancel, stop) = mpsc::channel::<()>();
         let result = select(&path, &stop, |_| {});
-        drop(cancel);
-        done(result);
+        if stop
+            .try_recv()
+            .is_err_and(|e| e == mpsc::TryRecvError::Empty)
+        {
+            done(result);
+        }
     });
+    cancel
 }
 
+#[cfg(target_os = "macos")]
 fn bridge(args: &[&str]) -> Result<String, String> {
     let out = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    let result = Command::new("/usr/bin/open")
+    let result = std::process::Command::new("/usr/bin/open")
         .args(["-g", "-n", "-W", "--stdout"])
         .arg(out.path())
         .arg(BRIDGE)
@@ -98,6 +121,7 @@ fn bridge(args: &[&str]) -> Result<String, String> {
     Err(msg.to_owned())
 }
 
+#[cfg(target_os = "macos")]
 fn frontmost(pid: &str) -> bool {
     objc2::rc::autoreleasepool(|_| {
         NSWorkspace::sharedWorkspace()
@@ -119,8 +143,11 @@ fn wait(stop: &Receiver<()>, ms: u64) -> Result<(), String> {
 }
 
 fn catalog() -> Result<Connection, String> {
-    let path = directories::BaseDirs::new()
-        .ok_or("Home directory unavailable")?
+    let dirs = directories::BaseDirs::new().ok_or("Home directory unavailable")?;
+    #[cfg(windows)]
+    let path = dirs.data_local_dir().join("Serato/Library/master.sqlite");
+    #[cfg(target_os = "macos")]
+    let path = dirs
         .home_dir()
         .join("Library/Application Support/Serato/Library/master.sqlite");
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -133,12 +160,17 @@ fn catalog() -> Result<Connection, String> {
 // Resolve the local file to its Serato entry, then search by the track's
 // title and artist. Fail closed on duplicate, missing or mismatched paths.
 fn lookup(db: &Connection, path: &Path) -> Result<(i64, String), String> {
+    // Keep the volume check and metadata lookup on the same SQLite snapshot.
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let portable = windows_paths::lookup_id(&tx, path)?;
+    #[cfg(target_os = "macos")]
     let portable = path
         .strip_prefix("/")
         .ok()
         .and_then(Path::to_str)
         .ok_or("Invalid music path")?;
-    let mut stmt = db
+    let mut stmt = tx
         .prepare("SELECT id,file_name,name,artist FROM asset WHERE portable_id=?1 AND is_missing=0 LIMIT 2")
         .map_err(|e| e.to_string())?;
     let matches = stmt
@@ -159,7 +191,13 @@ fn lookup(db: &Connection, path: &Path) -> Result<(i64, String), String> {
             "Serato path is ambiguous or mismatched".into()
         });
     };
-    if Some(file_name.as_str()) != path.file_name().and_then(|s| s.to_str()) {
+    if !path.file_name().is_some_and(|name| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(file_name.as_str())
+        } else {
+            name == file_name.as_str()
+        }
+    }) {
         return Err("Serato path is ambiguous or mismatched".into());
     }
     // Title and artist come from Serato's own catalog, so the query matches
@@ -241,13 +279,23 @@ pub struct Snapshot {
 /// follower mode can forward Serato state to a remote even while snapview
 /// itself is unfocused/occluded and no UI frames are running.
 pub struct Watcher {
+    #[cfg(windows)]
+    root: Arc<Mutex<Option<PathBuf>>>,
     pub latest: Option<(PathBuf, i64)>,
     pub played: HashSet<PathBuf>,
     updates: Receiver<Snapshot>,
     listeners: Arc<Mutex<Vec<Sender<Snapshot>>>>,
 }
 impl Watcher {
+    #[cfg(windows)]
+    pub fn set_root(&self, path: &Path) {
+        *self.root.lock().unwrap() = Some(path.to_owned());
+    }
     pub fn spawn(ctx: &Context) -> Self {
+        #[cfg(windows)]
+        let root = Arc::new(Mutex::new(None::<PathBuf>));
+        #[cfg(windows)]
+        let worker_root = root.clone();
         let (tx, updates) = mpsc::channel();
         let listeners = Arc::new(Mutex::new(vec![tx]));
         let listeners_thread = listeners.clone();
@@ -257,7 +305,11 @@ impl Watcher {
             loop {
                 // Read errors are transient (Serato busy or starting); the
                 // previous snapshot stays in force until the catalog recovers.
-                if let Ok(snapshot) = read_status() {
+                #[cfg(windows)]
+                let root = worker_root.lock().unwrap().clone();
+                #[cfg(not(windows))]
+                let root = None::<PathBuf>;
+                if let Ok(snapshot) = read_status(root.as_deref()) {
                     if snapshot != last {
                         last = snapshot.clone();
                         let alive = {
@@ -277,6 +329,8 @@ impl Watcher {
             }
         });
         Self {
+            #[cfg(windows)]
+            root,
             latest: None,
             played: Default::default(),
             updates,
@@ -305,9 +359,13 @@ impl Watcher {
     }
 }
 
-fn read_status() -> Result<Snapshot, String> {
+fn read_status(_root: Option<&Path>) -> Result<Snapshot, String> {
     let db = catalog()?;
-    let latest = db
+    #[cfg(windows)]
+    return windows_paths::status(&db, _root);
+    #[cfg(target_os = "macos")]
+    {
+        let latest = db
         .query_row(
             "SELECT a.portable_id, e.start_time FROM history_entry e JOIN asset a ON a.id = e.asset_id ORDER BY e.start_time DESC, e.rowid DESC LIMIT 1",
             [],
@@ -320,18 +378,22 @@ fn read_status() -> Result<Snapshot, String> {
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let played = db
-        .prepare("SELECT portable_id FROM asset WHERE dj_recently_played != 0")
-        .map_err(|e| e.to_string())?
-        .query_map([], |r| Ok(PathBuf::from("/").join(r.get::<_, String>(0)?)))
-        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .collect();
-    Ok(Snapshot { latest, played })
+        let played = db
+            .prepare("SELECT portable_id FROM asset WHERE dj_recently_played != 0")
+            .map_err(|e| e.to_string())?
+            .query_map([], |r| Ok(PathBuf::from("/").join(r.get::<_, String>(0)?)))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        Ok(Snapshot { latest, played })
+    }
 }
 
 fn select(path: &Path, stop: &Receiver<()>, progress: impl Fn(&'static str)) -> Outcome {
+    #[cfg(windows)]
+    let pid = windows::find()?;
+    #[cfg(target_os = "macos")]
     let pid = bridge(&["check"])?;
     let (id, query) = lookup(&catalog()?, path)?;
     progress("Queued · switch to Serato");
@@ -343,12 +405,18 @@ fn select(path: &Path, stop: &Receiver<()>, progress: impl Fn(&'static str)) -> 
         }
     }
     progress("Searching…");
-    // Allow the fullscreen Space switch to finish. Never redirect keys to
-    // the foreground application if Serato loses focus.
+    // Allow the window switch to settle before checking focus again.
     wait(stop, 180)?;
     if !frontmost(&pid) {
         return Err("Serato lost focus".into());
     }
+    #[cfg(windows)]
+    if lookup(&catalog()?, path)? != (id, query.clone()) {
+        return Err("Serato library changed while queued. Select again.".into());
+    }
+    #[cfg(windows)]
+    windows::search(&pid, &query, stop)?;
+    #[cfg(target_os = "macos")]
     if bridge(&["search", &query])? != pid {
         return Err("Serato restarted".into());
     }
@@ -376,6 +444,9 @@ fn select(path: &Path, stop: &Receiver<()>, progress: impl Fn(&'static str)) -> 
             if !matches!(state, Match::Unique | Match::Selected) {
                 continue;
             }
+            #[cfg(windows)]
+            windows::confirm(&pid, stop)?;
+            #[cfg(target_os = "macos")]
             bridge(&["confirm", &pid])?;
             confirmed = true;
         }
@@ -402,6 +473,7 @@ mod tests {
         db
     }
     #[test]
+    #[cfg(target_os = "macos")]
     fn resolves_paths_strictly() {
         let db = catalog();
         db.execute(
@@ -425,6 +497,7 @@ mod tests {
         assert!(lookup(&db, Path::new("/Users/x/Music/A.flac")).is_err());
     }
     #[test]
+    #[cfg(target_os = "macos")]
     fn builds_title_artist_queries() {
         let db = catalog();
         for (file, name, artist, query) in [

@@ -4,7 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=macos/SeratoBridge.swift");
     println!("cargo:rerun-if-changed=macos/Info.plist");
     // The Swift bridge (and codesigning) only exist on macOS. On other
-    // targets the app uses the Serato stub in src/serato.rs.
+    // targets the app uses native Win32 calls or the Serato stub.
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }

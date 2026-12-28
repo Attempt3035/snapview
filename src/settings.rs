@@ -260,15 +260,26 @@ impl App {
                 {
                     self.serato.clear();
                     self.save_config();
+                    self.push_follower_state();
                 }
                 ui.label("Select a track, then switch to Serato’s All library within two minutes. Snapview searches once and leaves the search in place. Loading stays manual.");
                 ui.label("Snapview follows the latest track loaded onto a deck and marks tracks played in the current Serato session, sourced read-only from its library.");
                 ui.label("Keep the library visible and close dialogs before switching. Always check the highlighted file before pressing Load.");
                 ui.separator();
+                #[cfg(target_os="macos")]
                 ui.label("On macOS 27.3 or later, allow Snapview Serato Bridge to access only Serato DJ Pro under Privacy & Security → System & App Protection Override → Choose Apps.");
+                #[cfg(windows)]
+                ui.label("Run both applications without administrator privileges. Release modifier keys and keep Serato in focus until the search is verified.");
                 ui.add_enabled_ui(self.cfg.serato && !self.remote.is_serving(), |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("Request access").clicked() {
+                        if ui
+                            .button(if cfg!(windows) {
+                                "Check connection"
+                            } else {
+                                "Request access"
+                            })
+                            .clicked()
+                        {
                             self.serato.request(None, &ctx);
                         }
                         if ui

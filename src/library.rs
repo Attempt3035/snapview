@@ -179,12 +179,34 @@ fn make(
         genres,
     })
 }
+fn visible_entry(entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+    if entry.file_name().to_string_lossy().starts_with('.') {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use walkdir::os::windows::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+        };
+        if let Ok(meta) = entry.metadata() {
+            let flags = meta.file_attributes();
+            // Avoid recursing through directory junctions when scanning a drive.
+            return flags & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == 0
+                && !(meta.is_dir() && flags & FILE_ATTRIBUTE_REPARSE_POINT != 0);
+        }
+    }
+    true
+}
 pub fn scan(root: &Path) -> Library {
     let mut lib = Library::default();
     for entry in walkdir::WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(visible_entry)
     {
         let e = match entry {
             Ok(e) => e,

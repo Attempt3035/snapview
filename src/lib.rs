@@ -6,8 +6,6 @@ mod library;
 mod music;
 mod remote;
 mod serato;
-#[cfg(target_os = "macos")]
-mod serato_macos;
 mod settings;
 
 use config::Config;
@@ -271,7 +269,7 @@ impl App {
         let cfg = config::load::<Config>(&config::global());
         let watcher = serato::Watcher::spawn(ctx);
         let (serato_sync_tx, serato_sync_rx) = mpsc::channel();
-        // On non-macOS the watcher stub never sends, so this thread idles.
+        // On unsupported platforms the watcher stub never sends.
         spawn_serato_sync_forwarder(watcher.subscribe(), serato_sync_rx);
         let mut app = Self {
             error: cfg.as_ref().err().cloned(),
@@ -463,6 +461,7 @@ impl App {
     fn follower_state(&self) -> remote::client::FollowerState {
         let (sel, active, played) = self.current_ids();
         remote::client::FollowerState {
+            serato: self.cfg.serato,
             view: ViewState::from_app(&self.cfg, &self.weights),
             selected: sel,
             active,
@@ -603,6 +602,7 @@ impl App {
                 has_folder: true,
             });
         let state = self.follower_state();
+        self.serato.clear();
         self.remote.connect(ctx, addr, method, payload, state);
         self.follow_serato_in_background();
     }
@@ -745,6 +745,8 @@ impl App {
         }
         self.flush();
         let root = root.canonicalize().unwrap_or(root);
+        #[cfg(windows)]
+        self.watcher.set_root(&root);
         self.cfg.folder = Some(root.clone());
         self.save_config();
         let weights = config::weights(&root);
@@ -1241,6 +1243,12 @@ impl eframe::App for App {
                         .as_ref()
                         .and_then(|(path, _)| lib.tracks.iter().position(|t| t.path == *path))
                         .unwrap_or_else(|| rand::random_range(0..lib.tracks.len().max(1)));
+                    self.played = self
+                        .watcher
+                        .played
+                        .iter()
+                        .filter_map(|p| lib.id_of_path(p))
+                        .collect();
                     self.lib = lib;
                     self.dirty = true;
                     self.art = art::Art::new(frame.wgpu_render_state().unwrap(), ctx);
